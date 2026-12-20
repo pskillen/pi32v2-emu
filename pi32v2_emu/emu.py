@@ -1,6 +1,7 @@
 """Low-level pi32v2 CPU binding."""
-import hashlib
 import ctypes
+import hashlib
+import threading
 from pathlib import Path
 
 from ._build import build
@@ -22,6 +23,7 @@ MMIO_FN = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32, ctype
 
 
 _lib = None
+_init_lock = threading.Lock()
 
 
 def lib():
@@ -66,8 +68,11 @@ def _range(addr, size=1):
 
 class Core:
     def __init__(self):
-        self.L = lib()
-        self.c = self.L.emu_new()
+        # The first emu_new builds the process-wide instruction index.
+        with _init_lock:
+            self.L = lib()
+            self.c = self.L.emu_new()
+        self._breakpoints = set()
         if not self.c:
             raise MemoryError()
         self._layout = []
@@ -85,9 +90,8 @@ class Core:
     # memory
     def map(self, base, size, writable=True):
         _range(base, size)
-        if self.L.emu_map(self.c, base, size, int(writable)):
+        if self.L.emu_map(self.c, base, size, int(bool(writable))):
             raise ValueError(f"cannot map {base:#x}+{size:#x}")
-
         self._layout.append((base, size, bool(writable)))
 
     def alias(self, base, target_base):
@@ -95,7 +99,6 @@ class Core:
         _range(target_base)
         if self.L.emu_alias(self.c, base, target_base):
             raise ValueError(f"no region at {target_base:#x} to alias")
-
         self._layout.append((base, 0, target_base))
 
     def poke(self, addr, data):
@@ -182,7 +185,6 @@ class Core:
         """The harness's idle-skipped time, which the native tick timer adds to the step count."""
         self.L.emu_set_skipped(self.c, n)
 
-
     # registers
     def get_reg(self, name):
         return self.L.emu_get(self.c, REG[name] if isinstance(name, str) else name)
@@ -217,6 +219,8 @@ class Core:
 
     def mmu(self, vbase, vsize, tlb, page_shift, valid_bit, page_mask, pbase=0):
         """A virtual data window through a TLB of 16-bit entries in flat memory (emu.h emu_mmu); tlb 0 is off."""
+        if not 0 <= page_shift < 32:
+            raise ValueError("page shift must be 0..31")
         self._options["mmu"] = (vbase, vsize, tlb, page_shift, valid_bit, page_mask, pbase)
         self.L.emu_mmu(self.c, vbase, vsize, tlb, page_shift, valid_bit, page_mask, pbase)
 
@@ -231,10 +235,18 @@ class Core:
         _range(addr)
         if self.L.emu_add_breakpoint(self.c, addr):
             raise ValueError(f"more than {MAX_BREAKPOINTS} breakpoints")
+        self._breakpoints.add(addr)
+
+    @property
+    def breakpoints(self):
+        return frozenset(self._breakpoints)
 
     def del_breakpoint(self, addr):
         _range(addr)
-        return self.L.emu_del_breakpoint(self.c, addr) == 0
+        if self.L.emu_del_breakpoint(self.c, addr):
+            return False
+        self._breakpoints.discard(addr)
+        return True
 
     def state_size(self):
         """The length of save()'s bytes for this core's memory map."""

@@ -621,7 +621,7 @@ static cent_t *decode_at(emu_t *c, uint32_t pc) {
     uint16_t w[3] = {0, 0, 0};
     uint32_t off = pc - r->base;
     int avail = 0;
-    for (int k = 0; k < 3 && off + 2 * k + 2 <= r->size; k++, avail++)
+    for (int k = 0; k < 3 && 2u * k + 2 <= r->size - off; k++, avail++)
         memcpy(&w[k], r->buf + off + 2 * k, 2);
     int f = match(w, avail);
     if (f < 0) {
@@ -1082,7 +1082,10 @@ int emu_decode(emu_t *c, uint32_t addr, int *len) {
     jmp_buf saved;
     memcpy(saved, c->jb, sizeof saved);
     int st = c->status;
+    char message[sizeof c->err];
+    memcpy(message, c->err, sizeof message);
     if (setjmp(c->jb)) {
+        memcpy(c->err, message, sizeof message);
         memcpy(c->jb, saved, sizeof saved);
         c->status = st;
         return -1;
