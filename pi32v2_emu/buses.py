@@ -1,4 +1,6 @@
 """Synchronous GPIO, SPI and in-memory slaves."""
+from contextlib import contextmanager
+
 from .machine import Device
 
 
@@ -11,14 +13,20 @@ class JlGpio(Device):
     def __init__(self, ports=4):
         self.regs = [[0] * 16 for _ in range(ports)]
         self.inputs = {}
+        self.events = []
         self.watchers = {}
         self.parts = []                  # pin-driven models (keypad, RF chip) whose state snapshots carry
         self.sources = {}                # input pin -> fn() giving its level now, or None (keypad matrix)
 
     def watch(self, pin, fn):
+        if not callable(fn):
+            raise ValueError("expected callable")
+        self.level(pin)
         self.watchers.setdefault(pin, []).append(fn)
 
     def level(self, pin):
+        if type(pin) is not int or not 0 <= pin < 16 * len(self.regs):
+            raise ValueError("invalid GPIO pin")
         r = self.regs[pin >> 4]
         bit = 1 << (pin & 15)
         if not r[self.DIR >> 2] & bit:
@@ -41,21 +49,28 @@ class JlGpio(Device):
 
     def write(self, off, size, value):
         port, reg = off // 0x40, (off % 0x40) & ~3
-        # only watched pins call anyone, and level() has no side effects: the others need not be evaluated
-        pins = [p for p in range(16 * port, 16 * port + 16) if p in self.watchers]
-        old = [self.level(p) for p in pins]
-        self.regs[port][reg >> 2] = value & 0xFFFF
-        for p, was in zip(pins, old):
+        with self.changes():
+            self.regs[port][reg >> 2] = value & 0xFFFF
+
+    @contextmanager
+    def changes(self):
+        # A row write may change an input on a different port. Sample RF
+        # data after the clock and select callbacks have driven the line.
+        before = [(p, self.level(p)) for p in self.watchers]
+        yield
+        for p, was in before:
             new = self.level(p)
             if new != was:
-                for fn in self.watchers[p]:
+                for fn in tuple(self.watchers[p]):
                     fn(new)
 
     def save(self):
-        return [list(r) for r in self.regs], dict(self.inputs), [p.save() for p in self.parts]
+        return [list(r) for r in self.regs], dict(self.inputs), [p.save() for p in self.parts], list(self.events)
 
     def load(self, state):
-        regs, inputs, parts = state
+        regs, inputs, parts, events = state
+        self.events.clear()
+        self.events.extend(events)
         self.regs = [list(r) for r in regs]
         self.inputs = dict(inputs)
         for p, st in zip(self.parts, parts):
@@ -288,6 +303,18 @@ class Lcd:
             if r > self.rows[1]:
                 r = self.rows[0]
         self.cur = (c, r)
+
+    def pixel(self, x, y):
+        if type(x) is not int or type(y) is not int or not (0 <= x < self.W and 0 <= y < self.H):
+            raise ValueError("invalid pixel")
+        return self.frame[y * self.W + x]
+
+    def region(self, x, y, width, height):
+        self.pixel(x, y)
+        if type(width) is not int or type(height) is not int or min(width, height) <= 0:
+            raise ValueError("invalid dimensions")
+        self.pixel(x + width - 1, y + height - 1)
+        return tuple(self.pixel(i, j) for j in range(y, y + height) for i in range(x, x + width))
 
     def rgb(self):
         """The frame as 8-bit RGB rows."""
