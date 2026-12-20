@@ -9,3 +9,7 @@ check: build
 
 demo-cpu:
 	$(PYTHON) -I examples/cpu.py
+
+.PHONY: demo-routine
+demo-routine:
+	$(PYTHON) -I examples/routine.py
