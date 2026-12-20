@@ -4,3 +4,5 @@ build/
 dist/
 *.so
 pi32v2_gen.c
+/tmp
+/.claude/worktrees/
