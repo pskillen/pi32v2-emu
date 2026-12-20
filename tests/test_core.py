@@ -632,3 +632,193 @@ class CallbackErrors(unittest.TestCase):
             self.assertIsInstance(c.mmio_error, ZeroDivisionError)
             recover()
             self.assertIsNone(c.mmio_error)
+
+
+def counted_loop(reg=3):
+    return enc("nop") + enc("add.ri.neg7", r=reg, n=127) + enc("bnez", r=reg, n=253)
+
+
+class CountedLoops(unittest.TestCase):
+    def pair(self, count, reg=3, prefix=b""):
+        code = prefix + counted_loop(reg) + SPIN
+        pair = [core_with(code, psr=0xfeed000f) for _ in range(2)]
+        for cpu in pair:
+            cpu.set_reg(reg, count)
+        pair[1].add_counted_loop(BASE + len(prefix))
+        return pair
+
+    def compare(self, pair, budget, trace=False):
+        slow, fast = pair
+        self.assertEqual(slow.run(budget, trace), fast.run(budget, trace))
+        self.assertEqual((slow.status, slow.error), (fast.status, fast.error))
+        # The digest binds the registration. Compare the whole C payload, including hidden state.
+        self.assertTrue(slow.save()[32:] == fast.save()[32:])
+        self.assertEqual(slow.accelerated_steps, 0)
+
+    def test_all_low_registers_wrap_flags_and_partial_budgets(self):
+        for reg in range(8):
+            for count in (0, 1, 2, 3, 5011, 0x80000002, 0xffffffff):
+                with self.subTest(reg=reg, count=count):
+                    pair = self.pair(count, reg)
+                    for budget in (0, 6, 1, 2, 8, 13, 3073, 13000):
+                        self.compare(pair, budget)
+                    if count == 5011:
+                        self.assertGreater(pair[1].accelerated_steps, 14000)
+                        self.assertEqual(pair[1].pc, BASE + 6)
+
+    def test_absolute_limits_resume_and_register_changes(self):
+        pair = self.pair(50000)
+        for limit in (1, 2, 17, 18, 19, 20, 5001, 5002):
+            for c in pair:
+                c.set_limit(limit)
+            self.compare(pair, 10000)
+            self.assertEqual(pair[1].steps, limit)
+        for c in pair:
+            c.set_limit(0)
+            c.set_reg(3, 7)
+        self.compare(pair, 100)
+        self.assertEqual(pair[1].r[3], 0)
+
+    def test_trace_stop_and_breakpoints(self):
+        pair = self.pair(100)
+        self.compare(pair, 30, trace=True)
+        for c in pair:
+            c.request_stop()
+        self.compare(pair, 50)
+        self.assertEqual(pair[1].status, emu.STOPPED)
+        self.assertEqual(pair[1].accelerated_steps, 0)
+        for offset in (0, 2, 4, 6):
+            pair = self.pair(100)
+            for c in pair:
+                c.add_breakpoint(BASE + offset)
+            self.compare(pair, 400)
+            self.assertEqual(pair[1].status, emu.BREAK)
+            self.assertEqual(pair[1].accelerated_steps > 0, offset == 6)
+            self.compare(pair, 20)
+
+    def test_irq_mask_delivery_and_return(self):
+        pair = [irq_core(counted_loop() + SPIN, enc("rti"), r3=100) for _ in range(2)]
+        pair[1].add_counted_loop(BASE)
+        for c in pair:
+            vector(c, 2)
+            c.irq_config(2, True, 3)
+            c.set_reg("ipmask", 4)
+            c.irq_line(2, True)
+        self.compare(pair, 30)
+        self.assertEqual(pair[1].accelerated_steps, 0)
+        for c in pair:
+            c.set_reg("ipmask", 0)
+        self.compare(pair, 1)
+        self.assertEqual(pair[1].get_reg("irq_entries"), 1)
+        for c in pair:
+            c.irq_line(2, False)
+        self.compare(pair, 30)
+        self.assertGreater(pair[1].accelerated_steps, 0)
+
+    def test_repeat_block_and_code_redirect(self):
+        for prefix in (enc("rep.i", b=0, n=5), enc("if.eq.rr", r=1, s=3, t=2, e=0)):
+            pair = self.pair(30, prefix=prefix)
+            self.compare(pair, 7)
+            self.assertEqual(pair[1].accelerated_steps, 0)
+        pair = self.pair(30)
+        for c in pair:
+            c.code_alias(BASE + 2, 2, BASE + 6)
+        self.compare(pair, 20)
+        self.assertEqual(pair[1].accelerated_steps, 0)
+
+    def test_capacity_address_zero_and_configuration(self):
+        c = emu.Core()
+        c.map(0, 60)
+        c.poke(0, counted_loop() * 9)
+        c.map(0xfffffffa, 6)
+        c.poke(0xfffffffa, counted_loop())
+        for head in (-1, 1, 2, 56, 60, 0xfffffffa, 0xfffffffc, 2**32):
+            with self.assertRaises(ValueError):
+                c.add_counted_loop(head)
+        self.assertEqual(c.counted_loops, ())
+        initial = c.snapshot()
+        for i in reversed(range(8)):
+            c.add_counted_loop(i * 6)
+        c.add_counted_loop(0)
+        self.assertEqual(c.counted_loops, tuple(range(0, 48, 6)))
+        with self.assertRaises(ValueError):
+            c.add_counted_loop(48)
+        with self.assertRaises(ValueError):
+            c.restore(initial)
+        c.set_reg(3, 10)
+        self.assertEqual(c.run(30), 30)
+        self.assertEqual((c.pc, c.accelerated_steps), (6, 27))
+        self.assertTrue(c.del_counted_loop(0))
+        self.assertFalse(c.del_counted_loop(0))
+        c.add_counted_loop(48)
+        c.clear_counted_loops()
+        c.restore(initial)
+        self.assertEqual(c.counted_loops, ())
+
+    def test_code_changes_reset_alias_and_restore(self):
+        pair = self.pair(70)
+        for c in pair:
+            c.alias(0x10000, 0)
+        self.compare(pair, 9)
+        before = pair[1].accelerated_steps
+        saved = [c.snapshot() for c in pair]
+        for c in pair:
+            c.poke(0x10000 + BASE + 2, enc("add.ri.neg7", r=3, n=126))
+        changed = [c.snapshot() for c in pair]
+        self.compare(pair, 30)
+        self.assertEqual(pair[1].accelerated_steps, before)
+        for c, data in zip(pair, saved):
+            c.restore(data)
+        self.compare(pair, 30)
+        self.assertGreater(pair[1].accelerated_steps, before)
+        before = pair[1].accelerated_steps
+        for c, data in zip(pair, changed):
+            c.restore(data)
+        self.compare(pair, 30)
+        self.assertEqual(pair[1].accelerated_steps, before)
+        for c in pair:
+            c.reset()
+            c.pc = BASE
+            c.set_reg(6, 40)
+            c.poke(BASE, counted_loop(6))
+        self.compare(pair, 30)
+        self.assertEqual(pair[1].r[6], 30)
+        self.assertGreater(pair[1].accelerated_steps, before)
+
+    def test_guest_store_changes_branch_register(self):
+        pair = self.pair(100)
+        self.compare(pair, 9)
+        before = pair[1].accelerated_steps
+        st = next(i for i, e in TABLE.items() if e["syntax"] == "h[{b}+{n}] = {d}" and i.startswith("st.h"))
+        for c in pair:
+            c.poke(BASE - 2, enc(st, b=1, d=2, n=0))
+            c.set_reg(1, BASE + 4)
+            c.set_reg(2, int.from_bytes(enc("bnez", r=0, n=253), "little"))
+            c.pc = BASE - 2
+        self.compare(pair, 60)
+        self.assertEqual(pair[1].accelerated_steps, before)
+        self.assertEqual(pair[1].pc, BASE + 6)
+
+    def test_machine_keeps_instruction_boundaries(self):
+        from pi32v2_emu import Machine
+        m = Machine()
+        m.map_rom(0, counted_loop())
+        m.core.add_counted_loop(0)
+        m.core.set_reg(3, 100)
+        result = m.run(300, until=101)
+        self.assertEqual((result.reason, result.steps, result.pc), ("time", 101, 4))
+        self.assertEqual(m.core.accelerated_steps, 0)
+
+    def test_callback_deadline_restricts_same_run(self):
+        ld, _ = ldst_ids()
+        pair = self.pair(100, prefix=enc(ld, b=1, d=2, n=0))
+        for c in pair:
+            c.set_reg(1, 0x10000)
+
+            def read(*args, cpu=c):
+                cpu.set_limit(26)
+                return 7
+            c.set_mmio(read)
+        self.compare(pair, 300)
+        self.assertEqual((pair[1].steps, pair[1].r[2]), (26, 7))
+        self.assertGreater(pair[1].accelerated_steps, 0)

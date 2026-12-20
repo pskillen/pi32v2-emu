@@ -14,6 +14,7 @@
 #include <setjmp.h>
 #include <stddef.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -80,7 +81,10 @@ struct emu {
     void *mmio_ctx;
     jmp_buf jb;
     int status, depth;
-    volatile int stop_req;
+    atomic_int stop_req;
+    uint32_t loop_heads[EMU_MAX_COUNTED_LOOPS];
+    int nloops;
+    uint64_t accelerated;
     uint64_t limit;             /* emu_set_limit: a run stops (EMU_OK) once steps reach it; 0 = none */
     uint32_t bp[EMU_MAX_BREAKPOINTS];
     int nbp;
@@ -785,6 +789,82 @@ static inline int at_breakpoint(emu_t *c) {
     return 0;
 }
 
+/* The three public 16-bit encodings: nop, add.ri.neg7 (raw 127),
+ * bnez (raw 253, relative to the end). The low three bits select r0..r7.
+ * Read live bytes, including through a writable alias, on every attempt. */
+static int loop_register(emu_t *c, uint32_t head) {
+    if ((head & 1) || head > UINT32_MAX - 6)
+        return -1;
+    uint16_t w[3];
+    if (emu_peek(c, head, (uint8_t *)w, sizeof w))
+        return -1;
+    int r = w[1] & 7;
+    return w[0] == 0 && w[1] == (0x3ff8 | r) && w[2] == (0x5df0 | r) ? r : -1;
+}
+
+static int loop_index(emu_t *c, uint32_t head) {
+    for (int i = 0; i < c->nloops; i++)
+        if (c->loop_heads[i] == head)
+            return i;
+    return -1;
+}
+
+int emu_add_counted_loop(emu_t *c, uint32_t head) {
+    if (loop_register(c, head) < 0)
+        return -1;
+    if (loop_index(c, head) >= 0)
+        return 0;
+    if (c->nloops == EMU_MAX_COUNTED_LOOPS)
+        return -1;
+    c->loop_heads[c->nloops++] = head;
+    return 0;
+}
+
+int emu_del_counted_loop(emu_t *c, uint32_t head) {
+    int i = loop_index(c, head);
+    if (i < 0)
+        return -1;
+    c->loop_heads[i] = c->loop_heads[--c->nloops];
+    return 0;
+}
+
+void emu_clear_counted_loops(emu_t *c) { c->nloops = 0; }
+uint64_t emu_accelerated_steps(emu_t *c) { return c->accelerated; }
+
+static int run_loop(emu_t *c, uint64_t budget) {
+    uint32_t head = c->pc;
+    if (loop_index(c, head) < 0 || c->blk_mode || c->rep_active || irq_requests(c) ||
+        (c->irq_on && active_level(c->sr[ICFG]) >= 0))
+        return 0;
+    for (int i = 0; i < c->nbp; i++)
+        if (c->bp[i] - head < 6)
+            return 0;
+    for (unsigned off = 0; off < 6; off += 2)
+        if (head + off - c->calias_base < c->calias_size)
+            return 0;
+    int r = loop_register(c, head);
+    if (r < 0)
+        return 0;
+    if (c->limit && budget > c->limit - c->steps)
+        budget = c->limit - c->steps;
+    uint64_t trips = budget / 3;
+    if (trips > 1024)
+        trips = 1024;  /* poll for stop at least every 3072 guest instructions */
+    if (c->r[r] && trips > c->r[r])
+        trips = c->r[r];  /* zero needs 2^32 decrements */
+    if (trips < 2)
+        return 0;
+
+    /* No memory or callbacks. Every elided branch is taken. Interpret the
+     * last whole trip to reconstruct all flags, PC and branch bookkeeping. */
+    c->r[r] -= trips - 1;
+    c->steps += 3 * (trips - 1);
+    c->accelerated += 3 * (trips - 1);
+    for (int i = 0; i < 3; i++)
+        step(c, NULL);
+    return 1;
+}
+
 static uint64_t run(emu_t *c, uint64_t n, uint32_t *trace, int machine, int sleeping) {
     uint64_t start = c->steps;
     c->status = EMU_OK;
@@ -819,6 +899,8 @@ static uint64_t run(emu_t *c, uint64_t n, uint32_t *trace, int machine, int slee
             snprintf(c->err, sizeof c->err, "breakpoint at %08x", c->pc);
             break;
         }
+        if (c->nloops && !machine && !trace && run_loop(c, n - (c->steps - start)))
+            continue;
         step(c, trace ? trace + EMU_TRACE_WORDS * (c->steps - start) : NULL);
         if (c->idle) {
             c->idle = 0;
@@ -844,7 +926,10 @@ uint64_t emu_machine_step(emu_t *c, int sleeping, uint32_t *trace) {
 
 emu_t *emu_new(void) {
     build_index();
-    return calloc(1, sizeof(emu_t));
+    emu_t *c = calloc(1, sizeof(emu_t));
+    if (c)
+        atomic_init(&c->stop_req, 0);
+    return c;
 }
 
 void emu_free(emu_t *c) {
