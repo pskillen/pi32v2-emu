@@ -32,6 +32,7 @@ assert cpu.step() == 1 and cpu.get_reg("r0") == 12
 ```
 
 - Use disjoint, even-aligned 32-bit regions of positive even size. Host `poke` can initialise read-only regions. `peek(address, size)` returns bytes. Guest unmapped accesses and read-only writes fault unless handled by a callback registered with `set_mmio`.
+- A memory callback receives address, width in bytes, a write flag and the written value (None on reads). Return an integer on read, None after a write, or False to fault. Exceptions and malformed read results fault the access and set `mmio_error`. The next run (including step or raw trace), reset or successful restore clears that exception.
 - `set_reg("r1", value)` writes a 32-bit register. `r` returns a copy of r0 through r15. `run(n)` returns completed steps, with a parallel pair counting as one. `steps` is cumulative. Use small bounds, especially with `trace=True`, which allocates for the whole budget and returns a count and pre-step rows.
 - Check `status` for OK, BREAK, FAULT, IDLE or STOPPED. Inspect `pc` and `error` before the next run. A breakpoint at the starting PC is bypassed to allow resuming. Inspect `breakpoints` and remove with `del_breakpoint(address)`.
 - Interrupts start disabled. Use `irq_setup(vector_base, swi_base)`, `irq_config(index, enable, priority)` and `irq_line(index, level)`. See [entry and gate rules](pi32v2_emu/emu.h) and [synthetic handlers](tests/test_core.py).

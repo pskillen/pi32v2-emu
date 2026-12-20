@@ -608,3 +608,27 @@ class Configuration(unittest.TestCase):
         for shift in (-1, 32, 256):
             c.L.emu_mmu(c.c, 0, 2, 1, shift, 1, 0, 0)
             self.assertEqual(c.snapshot(), before)
+
+
+class CallbackErrors(unittest.TestCase):
+    def test_invalid_result_faults_and_next_run_recovers(self):
+        ld, _ = ldst_ids()
+        c = core_with(enc(ld, d=2, b=1, n=0), r1=0x10000)
+        for invalid in (object(), None, [], 1.25):
+            c.set_mmio(lambda *_: invalid)
+            self.assertEqual((c.step(), c.pc, c.status), (0, BASE, emu.FAULT))
+            self.assertIsInstance(c.mmio_error, TypeError)
+        c.set_mmio(lambda *_: 123)
+        self.assertEqual((c.step(), c.r[2], c.status), (1, 123, emu.OK))
+        self.assertIsNone(c.mmio_error)
+
+    def test_raw_trace_reset_and_restore_clear_diagnostics(self):
+        ld, _ = ldst_ids()
+        c = core_with(enc(ld, d=2, b=1, n=0), r1=0x10000)
+        c.set_mmio(lambda *_: 1 // 0)
+        saved = c.snapshot()
+        for recover in (lambda: c.run_raw_trace(0), lambda: c.restore(saved), c.reset):
+            self.assertEqual(c.run_raw_trace(1)[0], 0)
+            self.assertIsInstance(c.mmio_error, ZeroDivisionError)
+            recover()
+            self.assertIsNone(c.mmio_error)

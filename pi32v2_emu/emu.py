@@ -1,6 +1,7 @@
 """Low-level pi32v2 CPU binding."""
 import ctypes
 import hashlib
+import operator
 import threading
 from pathlib import Path
 
@@ -139,23 +140,20 @@ class Core:
             return
 
         def cb(_ctx, addr, size, write, value):
-            if write == 2:
-                try:
-                    self.notify(addr, value[0])
-                except Exception as ex:  # noqa: BLE001
-                    self.mmio_error = ex
-                    return 1
-                return 0
             try:
+                if write == 2:
+                    self.notify(addr, value[0])
+                    return 0
                 got = fn(addr, size, bool(write), value[0] if write else None)
-            except Exception as ex:  # noqa: BLE001  (an exception must not cross the C frames)
-                self.mmio_error = ex         # the core faults; this says why
+                if got is False:
+                    return 1
+                if not write:
+                    value[0] = operator.index(got) & 0xFFFFFFFFFFFFFFFF
+                return 0
+            except BaseException as ex:  # No Python exception can unwind through a ctypes callback.
+                self.mmio_error = ex
                 return 1
-            if got is False:
-                return 1
-            if not write:
-                value[0] = int(got or 0) & 0xFFFFFFFFFFFFFFFF
-            return 0
+
         self._mmio = MMIO_FN(cb)
         self.L.emu_set_mmio(self.c, self._mmio, None)
 
@@ -236,6 +234,7 @@ class Core:
         return [self.L.emu_get(self.c, i) for i in range(16)]
 
     def reset(self):
+        self.mmio_error = None
         self.L.emu_reset(self.c)
 
     # interrupts (emu.h: off until irq_setup)
@@ -343,6 +342,7 @@ class Core:
         (pc, [r0..r15], sp, rets, psr), the state before that step."""
         _unsigned(n, 64)
         buf = (ctypes.c_uint32 * (TRACE_WORDS * n))() if trace else None
+        self.mmio_error = None
         done = self.L.emu_run(self.c, n, buf)
         if not trace:
             return done
@@ -356,6 +356,7 @@ class Core:
         """Run with the trace left as a flat ctypes array (fast path for long lockstep runs)."""
         _unsigned(n, 64)
         buf = (ctypes.c_uint32 * (TRACE_WORDS * n))()
+        self.mmio_error = None
         done = self.L.emu_run(self.c, n, buf)
         return done, buf
 
