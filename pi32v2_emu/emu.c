@@ -243,7 +243,7 @@ static inline int native_rd(emu_t *c, uint32_t a, uint32_t n, uint64_t *v) {
         *v = c->ipmask;
         return 1;
     }
-    if (c->p33_on && a - c->p33_base < 0x100u) {
+    if (c->p33_on && a - c->p33_base <= 0x100u - n) {
         uint32_t off = (a - c->p33_base) & ~3u, w = c->p33_words[off >> 2];
         *v = off == 8 ? (w & ~2u) : w;                   /* CON bit 1 (busy) reads 0 */
         return 1;
@@ -260,7 +260,7 @@ static inline int native_wr(emu_t *c, uint32_t a, uint32_t n, uint64_t v) {
             c->ipmask_plain[a - c->ipmask_addr + i] = (uint8_t)(v >> (8 * i));
         return 1;
     }
-    if (c->p33_on && a - c->p33_base < 0x100u) {
+    if (c->p33_on && a - c->p33_base <= 0x100u - n) {
         p33_write(c, (a - c->p33_base) & ~3u, (uint32_t)v, a, n);
         return 1;
     }

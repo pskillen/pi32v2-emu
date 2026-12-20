@@ -270,6 +270,9 @@ class Core:
         self._options["mmu"] = (vbase, vsize, tlb, page_shift, valid_bit, page_mask, pbase)
         self.L.emu_mmu(self.c, vbase, vsize, tlb, page_shift, valid_bit, page_mask, pbase)
 
+    def _guest_tlb(self, base, size, tlb):
+        self.L.emu_mmu(self.c, base, size, tlb, 7, 0x2000, 0x1fff, 0)
+
     def irq_line(self, idx, level):
         _unsigned(idx, 6)
         _unsigned(level, 1)
