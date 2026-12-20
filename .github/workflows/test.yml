@@ -15,7 +15,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
-      - run: make check demo-cpu demo-routine
+      - run: make check demo-cpu demo-routine demo-machine
       - run: python -m pip install .
       - name: Run from installed source
         working-directory: /tmp
@@ -23,3 +23,4 @@ jobs:
           export PI32V2_EMU_BUILD="$(mktemp -d)"
           python -I -c 'import pi32v2_emu as api; c = api.Core(); c.map(0, 2); c.poke(0, bytes.fromhex("4125")); assert c.step() == 1 and c.r[1] == 5'
           python -I "$GITHUB_WORKSPACE/examples/routine.py" --installed
+          python -I "$GITHUB_WORKSPACE/examples/machine.py" --installed

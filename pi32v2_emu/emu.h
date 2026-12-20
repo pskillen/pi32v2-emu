@@ -64,6 +64,8 @@ int emu_load(emu_t *c, const uint8_t *buf, uint64_t n);
 /* Run up to n steps (an instruction, or a parallel pair); returns the steps run. Stops early on a fault, a
  * breakpoint, idle, or after emu_request_stop. trace, if not NULL, receives EMU_TRACE_WORDS words per step. */
 uint64_t emu_run(emu_t *c, uint64_t n, uint32_t *trace);
+/* Strict breakpoints, waiting for a deliverable IRQ when sleeping. At most one instruction. */
+uint64_t emu_machine_step(emu_t *c, int sleeping, uint32_t *trace);
 void emu_request_stop(emu_t *c);
 /* A run ends with EMU_OK, early, once the step count reaches steps (0: no limit). Settable from the memory
  * callback, so a device whose next event moves earlier during a run can cut it short. Not part of snapshots. */

@@ -243,7 +243,7 @@ static inline int native_rd(emu_t *c, uint32_t a, uint32_t n, uint64_t *v) {
         *v = c->ipmask;
         return 1;
     }
-    if (c->p33_on && a - c->p33_base < 0x100u) {
+    if (c->p33_on && a - c->p33_base <= 0x100u - n) {
         uint32_t off = (a - c->p33_base) & ~3u, w = c->p33_words[off >> 2];
         *v = off == 8 ? (w & ~2u) : w;                   /* CON bit 1 (busy) reads 0 */
         return 1;
@@ -260,19 +260,22 @@ static inline int native_wr(emu_t *c, uint32_t a, uint32_t n, uint64_t v) {
             c->ipmask_plain[a - c->ipmask_addr + i] = (uint8_t)(v >> (8 * i));
         return 1;
     }
-    if (c->p33_on && a - c->p33_base < 0x100u) {
+    if (c->p33_on && a - c->p33_base <= 0x100u - n) {
         p33_write(c, (a - c->p33_base) & ~3u, (uint32_t)v, a, n);
         return 1;
     }
     return 0;
 }
 
+/* Only flat accesses consume the translated address. On a split or refused
+ * transfer, dispatch the original virtual access so the callback can validate
+ * every byte before committing a write. */
 static uint64_t rdn(emu_t *c, uint32_t a, uint32_t n) {
-    a = mmu_xlate(c, a, n);
-    region_t *r = find(c, a, n);
+    uint32_t flat = mmu_xlate(c, a, n);
+    region_t *r = find(c, flat, n);
     if (r) {
         uint64_t v = 0;
-        memcpy(&v, r->buf + (a - r->base), n);
+        memcpy(&v, r->buf + (flat - r->base), n);
         return v;
     }
     uint64_t v = 0;
@@ -286,11 +289,11 @@ static uint64_t rdn(emu_t *c, uint32_t a, uint32_t n) {
 }
 
 static void wrn(emu_t *c, uint32_t a, uint32_t n, uint64_t v) {
-    a = mmu_xlate(c, a, n);
-    region_t *r = find(c, a, n);
+    uint32_t flat = mmu_xlate(c, a, n);
+    region_t *r = find(c, flat, n);
     if (r && r->writable) {
-        memcpy(r->buf + (a - r->base), &v, n);
-        invalidate(r, a, n);
+        memcpy(r->buf + (flat - r->base), &v, n);
+        invalidate(r, flat, n);
         return;
     }
     if (!r && native_wr(c, a, n, v))
@@ -782,7 +785,7 @@ static inline int at_breakpoint(emu_t *c) {
     return 0;
 }
 
-uint64_t emu_run(emu_t *c, uint64_t n, uint32_t *trace) {
+static uint64_t run(emu_t *c, uint64_t n, uint32_t *trace, int machine, int sleeping) {
     uint64_t start = c->steps;
     c->status = EMU_OK;
     c->err[0] = 0;
@@ -801,13 +804,17 @@ uint64_t emu_run(emu_t *c, uint64_t n, uint32_t *trace) {
             snprintf(c->err, sizeof c->err, "stop requested at %08x", c->pc);
             break;
         }
-        if (c->irq_on && irq_requests(c))
-            irq_try(c);
+        if (c->irq_on && irq_requests(c) && irq_try(c))
+            sleeping = 0;
+        if (sleeping) {
+            c->status = EMU_IDLE;
+            break;
+        }
         if (c->pc - c->calias_base < c->calias_size)
             c->pc = c->pc - c->calias_base + c->calias_to;
         /* a breakpoint stops before its instruction, except where the run started (so a run resumes from it); an
          * interrupt entered before the first step does stop at a breakpoint on its handler */
-        if (c->nbp && !(c->steps == start && c->pc == resume_pc) && at_breakpoint(c)) {
+        if (c->nbp && (machine || c->steps != start || c->pc != resume_pc) && at_breakpoint(c)) {
             c->status = EMU_BREAK;
             snprintf(c->err, sizeof c->err, "breakpoint at %08x", c->pc);
             break;
@@ -815,7 +822,7 @@ uint64_t emu_run(emu_t *c, uint64_t n, uint32_t *trace) {
         step(c, trace ? trace + EMU_TRACE_WORDS * (c->steps - start) : NULL);
         if (c->idle) {
             c->idle = 0;
-            if (c->irq_on && irq_requests(c) && irq_try(c))
+            if (!machine && c->irq_on && irq_requests(c) && irq_try(c))
                 continue;           /* a deliverable source wakes it at once */
             c->status = EMU_IDLE;
             snprintf(c->err, sizeof c->err, "idle at %08x", c->sr[15]);
@@ -823,6 +830,14 @@ uint64_t emu_run(emu_t *c, uint64_t n, uint32_t *trace) {
         }
     }
     return c->steps - start;
+}
+
+uint64_t emu_run(emu_t *c, uint64_t n, uint32_t *trace) {
+    return run(c, n, trace, 0, 0);
+}
+
+uint64_t emu_machine_step(emu_t *c, int sleeping, uint32_t *trace) {
+    return run(c, 1, trace, 1, sleeping);
 }
 
 /* ---- API ------------------------------------------------------------------------------------------------- */

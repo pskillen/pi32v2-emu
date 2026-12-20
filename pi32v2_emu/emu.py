@@ -38,6 +38,7 @@ def lib():
             "emu_poke": (i, [p, u32, ctypes.c_char_p, u32]), "emu_peek": (i, [p, u32, ctypes.c_char_p, u32]),
             "emu_set_mmio": (None, [p, MMIO_FN, p]),
             "emu_get": (u32, [p, i]), "emu_set": (None, [p, i, u32]),
+            "emu_machine_step": (u64, [p, i, ctypes.POINTER(u32)]),
             "emu_run": (u64, [p, u64, ctypes.POINTER(u32)]), "emu_request_stop": (None, [p]),
             "emu_status": (i, [p]), "emu_error": (ctypes.c_char_p, [p]), "emu_steps": (u64, [p]),
             "emu_decode": (i, [p, u32, ctypes.POINTER(i)]), "emu_form_count": (i, []),
@@ -269,6 +270,9 @@ class Core:
         self._options["mmu"] = (vbase, vsize, tlb, page_shift, valid_bit, page_mask, pbase)
         self.L.emu_mmu(self.c, vbase, vsize, tlb, page_shift, valid_bit, page_mask, pbase)
 
+    def _guest_tlb(self, base, size, tlb):
+        self.L.emu_mmu(self.c, base, size, tlb, 7, 0x2000, 0x1fff, 0)
+
     def irq_line(self, idx, level):
         _unsigned(idx, 6)
         _unsigned(level, 1)
@@ -351,6 +355,14 @@ class Core:
             w = buf[TRACE_WORDS * k:TRACE_WORDS * (k + 1)]
             rows.append((w[0], list(w[1:17]), w[17], w[18], w[19]))
         return done, rows
+
+    def _machine_step(self, sleeping, rows):
+        buf = (ctypes.c_uint32 * TRACE_WORDS)() if rows is not None else None
+        self.mmio_error = None
+        done = self.L.emu_machine_step(self.c, sleeping, buf)
+        if done and rows is not None:
+            rows.append((buf[0], buf[1:17], buf[17], buf[18], buf[19]))
+        return done
 
     def run_raw_trace(self, n):
         """Run with the trace left as a flat ctypes array (fast path for long lockstep runs)."""
