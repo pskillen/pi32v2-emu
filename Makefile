@@ -13,3 +13,7 @@ demo-cpu:
 .PHONY: demo-routine
 demo-routine:
 	$(PYTHON) -I examples/routine.py
+
+.PHONY: demo-machine
+demo-machine:
+	$(PYTHON) -I examples/machine.py
