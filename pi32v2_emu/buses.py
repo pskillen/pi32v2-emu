@@ -18,6 +18,9 @@ class JlGpio(Device):
         self.parts = []                  # pin-driven models (keypad, RF chip) whose state snapshots carry
         self.sources = {}                # input pin -> fn() giving its level now, or None (keypad matrix)
 
+    def config(self):
+        return len(self.regs), tuple(map(type, self.parts))
+
     def watch(self, pin, fn):
         if not callable(fn):
             raise ValueError("expected callable")
@@ -87,6 +90,9 @@ class JlSpi(Device):
         self.slaves = list(slaves)
         self.con = self.baud = self.buf = self.adr = self.cnt = 0
         self.bytes = 0                       # bytes clocked, for tests and logs
+
+    def config(self):
+        return tuple((type(s), s.config()) for s in self.slaves)
 
     def _xfer(self, out):
         self.bytes += 1
@@ -164,11 +170,16 @@ class SpiNor:
             self.cmd = []
         self.selected = sel
 
+    def config(self):
+        return len(self.data), self.jedec
+
     def _addr(self):
         c = self.cmd
         return ((c[1] << 16) | (c[2] << 8) | c[3]) % len(self.data)
 
     def xfer(self, b):
+        if not self.selected:
+            return 0xFF
         c = self.cmd
         c.append(b)
         op = c[0]
@@ -261,10 +272,15 @@ class Lcd:
     def cs(self, level):
         self.selected = not level
 
+    def config(self):
+        return self.W, self.H, self.x_offset
+
     def dc(self, level):
         self.data = 1 if level else 0
 
     def xfer(self, b):
+        if not self.selected:
+            return 0xFF
         if not self.data:
             self.cmd, self.params, self.hi = b, [], None
             self.commands[b] = self.commands.get(b, 0) + 1
