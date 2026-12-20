@@ -782,7 +782,7 @@ static inline int at_breakpoint(emu_t *c) {
     return 0;
 }
 
-uint64_t emu_run(emu_t *c, uint64_t n, uint32_t *trace) {
+static uint64_t run(emu_t *c, uint64_t n, uint32_t *trace, int machine, int sleeping) {
     uint64_t start = c->steps;
     c->status = EMU_OK;
     c->err[0] = 0;
@@ -801,13 +801,17 @@ uint64_t emu_run(emu_t *c, uint64_t n, uint32_t *trace) {
             snprintf(c->err, sizeof c->err, "stop requested at %08x", c->pc);
             break;
         }
-        if (c->irq_on && irq_requests(c))
-            irq_try(c);
+        if (c->irq_on && irq_requests(c) && irq_try(c))
+            sleeping = 0;
+        if (sleeping) {
+            c->status = EMU_IDLE;
+            break;
+        }
         if (c->pc - c->calias_base < c->calias_size)
             c->pc = c->pc - c->calias_base + c->calias_to;
         /* a breakpoint stops before its instruction, except where the run started (so a run resumes from it); an
          * interrupt entered before the first step does stop at a breakpoint on its handler */
-        if (c->nbp && !(c->steps == start && c->pc == resume_pc) && at_breakpoint(c)) {
+        if (c->nbp && (machine || c->steps != start || c->pc != resume_pc) && at_breakpoint(c)) {
             c->status = EMU_BREAK;
             snprintf(c->err, sizeof c->err, "breakpoint at %08x", c->pc);
             break;
@@ -823,6 +827,14 @@ uint64_t emu_run(emu_t *c, uint64_t n, uint32_t *trace) {
         }
     }
     return c->steps - start;
+}
+
+uint64_t emu_run(emu_t *c, uint64_t n, uint32_t *trace) {
+    return run(c, n, trace, 0, 0);
+}
+
+uint64_t emu_machine_step(emu_t *c, int sleeping, uint32_t *trace) {
+    return run(c, 1, trace, 1, sleeping);
 }
 
 /* ---- API ------------------------------------------------------------------------------------------------- */
