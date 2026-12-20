@@ -17,3 +17,7 @@ demo-routine:
 .PHONY: demo-machine
 demo-machine:
 	$(PYTHON) -I examples/machine.py
+
+.PHONY: demo-mini
+demo-mini:
+	$(PYTHON) -I examples/mini.py

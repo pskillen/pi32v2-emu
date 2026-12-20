@@ -5,3 +5,5 @@ is copyright 2026 Julius Vitkauskas, dedicated under [CC0-1.0](pi32v2_emu/CC0-1.
 The upstream REUSE.toml covers isa/**. Git blob cdc515527a3efffcbadf78898e49aae0475953f0.
 
 The AC695N models and device interfaces adapt GPL-3.0-only emulator work by Patrick Skillen.
+
+The Mini and bus models adapt GPL-3.0-only emulator work by Patrick Skillen.
