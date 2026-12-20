@@ -61,8 +61,24 @@ def lib():
     return _lib
 
 
+def _unsigned(value, bits):
+    if not isinstance(value, int) or not 0 <= value < 1 << bits:
+        raise ValueError(f"expected an unsigned {bits}-bit integer, got {value!r}")
+    return value
+
+
+def _register(name):
+    if isinstance(name, str):
+        return REG[name]
+    if not isinstance(name, int) or not 0 <= name <= REG["irq_entries"]:
+        raise ValueError("register index must be 0..38")
+    return name
+
+
 def _range(addr, size=1):
-    if not (0 <= addr < 2**32 and 0 <= size < 2**32 and addr + size <= 2**32):
+    _unsigned(addr, 32)
+    _unsigned(size, 32)
+    if addr + size > 2**32:
         raise ValueError("outside the 32-bit address space")
 
 
@@ -90,6 +106,7 @@ class Core:
     # memory
     def map(self, base, size, writable=True):
         _range(base, size)
+        _unsigned(writable, 1)
         if self.L.emu_map(self.c, base, size, int(bool(writable))):
             raise ValueError(f"cannot map {base:#x}+{size:#x}")
         self._layout.append((base, size, bool(writable)))
@@ -145,6 +162,8 @@ class Core:
     # native devices (emu.h): served in the core, no memory callback
     def native_ipmask(self, addr, on=True):
         """The word at addr reads and writes the core's ipmask."""
+        _range(addr)
+        _unsigned(on, 1)
         self._options["native_ipmask"] = (addr, on)
         self.L.emu_native_ipmask(self.c, addr, int(on))
         self.native_ipmask_addr = addr & ~3 if on else None
@@ -153,22 +172,30 @@ class Core:
         return self.L.emu_ipmask_plain_get(self.c)
 
     def ipmask_plain_set(self, value):
+        _unsigned(value, 56)
         self.L.emu_ipmask_plain_set(self.c, value)
 
     def native_p33(self, base, on=True):
         """P33 link and register file at base, in the core (notifications go to self.notify)."""
+        _range(base, 256)
+        _unsigned(on, 1)
         self._options["native_p33"] = (base, on)
         self.L.emu_native_p33(self.c, base, int(on))
 
     def native_p33_notify(self, reg, on=True):
+        _unsigned(reg, 10)
+        _unsigned(on, 1)
         self._options[f"notify{reg}"] = on
         self.L.emu_native_p33_notify(self.c, reg, int(on))
 
     def native_p33_reg(self, reg):
+        _unsigned(reg, 10)
         return self.L.emu_native_p33_reg(self.c, reg)
 
     def native_tick(self, con_addr, on=True):
         """Tick-timer reads at con_addr served in the core (emu.h emu_native_tick)."""
+        _range(con_addr, 12)
+        _unsigned(on, 1)
         self._options["native_tick"] = (con_addr, on)
         self.L.emu_native_tick(self.c, con_addr, int(on))
 
@@ -179,18 +206,22 @@ class Core:
         return tuple(buf)
 
     def tick_set(self, con, cnt, prd, t0):
-        self.L.emu_tick_set(self.c, (ctypes.c_uint64 * 4)(con & 0xFFFFFFFF, cnt & 0xFFFFFFFF, prd & 0xFFFFFFFF, t0))
+        for value in (con, cnt, prd):
+            _unsigned(value, 32)
+        _unsigned(t0, 64)
+        self.L.emu_tick_set(self.c, (ctypes.c_uint64 * 4)(con, cnt, prd, t0))
 
     def set_skipped(self, n):
         """The harness's idle-skipped time, which the native tick timer adds to the step count."""
+        _unsigned(n, 64)
         self.L.emu_set_skipped(self.c, n)
 
     # registers
     def get_reg(self, name):
-        return self.L.emu_get(self.c, REG[name] if isinstance(name, str) else name)
+        return self.L.emu_get(self.c, _register(name))
 
     def set_reg(self, name, value):
-        self.L.emu_set(self.c, REG[name] if isinstance(name, str) else name, value & 0xFFFFFFFF)
+        self.L.emu_set(self.c, _register(name), value & 0xFFFFFFFF)
 
     @property
     def pc(self):
@@ -209,25 +240,45 @@ class Core:
 
     # interrupts (emu.h: off until irq_setup)
     def irq_setup(self, vector_base, swi_base, on=True):
+        _range(vector_base, 256)
+        _unsigned(on, 1)
+        if not isinstance(swi_base, int) or not 0 <= swi_base <= 60:
+            raise ValueError("four software interrupt lines must fit in 0..63")
         self._options["irq_setup"] = (vector_base, swi_base, on)
         self.L.emu_irq_setup(self.c, int(on), vector_base, swi_base)
 
     def code_alias(self, base, size, to):
         """Steps starting in [base, base + size) run from to + offset (emu.h emu_code_alias)."""
+        _range(base, size)
+        _range(to, size)
         self._options["code_alias"] = (base, size, to)
         self.L.emu_code_alias(self.c, base, size, to)
 
     def mmu(self, vbase, vsize, tlb, page_shift, valid_bit, page_mask, pbase=0):
         """A virtual data window through a TLB of 16-bit entries in flat memory (emu.h emu_mmu); tlb 0 is off."""
-        if not 0 <= page_shift < 32:
-            raise ValueError("page shift must be 0..31")
+        _range(vbase, vsize)
+        _range(tlb)
+        _range(pbase)
+        _unsigned(page_shift, 5)
+        _unsigned(valid_bit, 16)
+        _unsigned(page_mask, 16)
+        if tlb and vsize:
+            pages = ((vsize - 1) >> page_shift) + 1
+            _range(tlb, 2 * pages)
+            if pbase + ((page_mask + 1) << page_shift) > 2**32:
+                raise ValueError("physical page range wraps")
         self._options["mmu"] = (vbase, vsize, tlb, page_shift, valid_bit, page_mask, pbase)
         self.L.emu_mmu(self.c, vbase, vsize, tlb, page_shift, valid_bit, page_mask, pbase)
 
     def irq_line(self, idx, level):
+        _unsigned(idx, 6)
+        _unsigned(level, 1)
         self.L.emu_irq_line(self.c, idx, int(bool(level)))
 
     def irq_config(self, idx, enable, prio):
+        _unsigned(idx, 6)
+        _unsigned(enable, 1)
+        _unsigned(prio, 3)
         self.L.emu_irq_config(self.c, idx, int(bool(enable)), prio)
 
     # breakpoints and snapshots
@@ -290,8 +341,7 @@ class Core:
     def run(self, n, trace=False):
         """Run up to n steps. Returns the steps run, or (steps, trace rows) with trace=True; each row is
         (pc, [r0..r15], sp, rets, psr), the state before that step."""
-        if not 0 <= n < 2**64:
-            raise ValueError("invalid step count")
+        _unsigned(n, 64)
         buf = (ctypes.c_uint32 * (TRACE_WORDS * n))() if trace else None
         done = self.L.emu_run(self.c, n, buf)
         if not trace:
@@ -304,14 +354,14 @@ class Core:
 
     def run_raw_trace(self, n):
         """Run with the trace left as a flat ctypes array (fast path for long lockstep runs)."""
-        if not 0 <= n < 2**64:
-            raise ValueError("invalid step count")
+        _unsigned(n, 64)
         buf = (ctypes.c_uint32 * (TRACE_WORDS * n))()
         done = self.L.emu_run(self.c, n, buf)
         return done, buf
 
     def set_limit(self, steps):
         """A run ends (status OK) once the step count reaches steps; 0 clears it."""
+        _unsigned(steps, 64)
         self.L.emu_set_limit(self.c, steps)
 
     def request_stop(self):

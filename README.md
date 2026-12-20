@@ -44,3 +44,12 @@ assert cpu.step() == 1 and cpu.get_reg("r0") == 12
 The C API retains optional register, interrupt mask, P33 and timer hooks, off by default. Device integration and loop acceleration are outside this CPU package. There is no sandbox or hardware access.
 
 See [licensing and table provenance](NOTICE.md).
+
+## Host configuration limits
+
+Python rejects invalid configuration before changing the core. Boolean switches accept 0 or 1. Addresses and region sizes are unsigned 32-bit integers and each range must fit without wrapping.
+
+- Register indices span 0–38. Register values wrap modulo 2³². Step counts, absolute limits, skipped steps and tick timestamps are unsigned 64-bit values. A zero limit disables the absolute stop.
+- Both code alias ranges must fit. Zero size disables translation. The interrupt table spans 256 bytes. IRQ indices span 0–63, priorities 0–7 and the base of the four software IRQs 0–60.
+- MMU page shifts span 0–31. The valid bit and page mask are 16-bit fields. The virtual window, two-byte entries for all covered pages and all selectable physical pages must fit. A zero table address disables translation.
+- The optional P33 window spans 256 bytes with register indices 0–1023. The tick window spans 12 bytes with three unsigned 32-bit registers. IPMASK selects the word containing its address and stores seven backing bytes packed into an unsigned 56-bit value.

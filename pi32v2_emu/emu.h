@@ -94,7 +94,9 @@ void emu_code_alias(emu_t *c, uint32_t base, uint32_t size, uint32_t to);
 /* A virtual data window, none after emu_new: an access to [vbase, vbase + vsize) goes through the 16-bit TLB entry
  * at tlb + 2 * ((addr - vbase) >> page_shift); when (entry & valid_bit) it lands on pbase + ((entry & page_mask)
  * << page_shift) + the offset in the page. An invalid entry, an access crossing a page, or a TLB outside the flat
- * regions leaves the access to the memory callback at its virtual address. tlb = 0 turns the window off. */
+ * regions leaves the access to the memory callback at its virtual address. tlb = 0 turns the window off.
+ * Invalid settings leave the previous configuration intact. Shift must be 0..31 and both masks 16-bit.
+ * The virtual window, active table and all selectable physical pages must fit the 32-bit address space. */
 void emu_mmu(emu_t *c, uint32_t vbase, uint32_t vsize, uint32_t tlb, int page_shift, uint32_t valid_bit,
              uint32_t page_mask, uint32_t pbase);
 

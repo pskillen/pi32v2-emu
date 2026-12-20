@@ -974,6 +974,15 @@ void emu_irq_setup(emu_t *c, int on, uint32_t vector_base, int swi_base) {
 
 void emu_mmu(emu_t *c, uint32_t vbase, uint32_t vsize, uint32_t tlb, int page_shift, uint32_t valid_bit,
              uint32_t page_mask, uint32_t pbase) {
+    const uint64_t end = 1ull << 32;
+    if (page_shift < 0 || page_shift >= 32 || valid_bit > UINT16_MAX || page_mask > UINT16_MAX ||
+        (uint64_t)vbase + vsize > end)
+        return;
+    if (tlb && vsize) {
+        uint64_t pages = ((vsize - 1u) >> page_shift) + 1ull;
+        if (tlb + 2 * pages > end || pbase + ((page_mask + 1ull) << page_shift) > end)
+            return;
+    }
     c->mmu_vbase = vbase;
     c->mmu_vsize = vsize;
     c->mmu_tlb = tlb;

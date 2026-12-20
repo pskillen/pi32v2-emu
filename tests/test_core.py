@@ -537,3 +537,74 @@ class Boundaries(unittest.TestCase):
             self.assertEqual((c.run(2), c.pc, c.r[0], c.steps), (2, BASE + 6, 12, 3))
             c.poke(BASE, bytes(6))
             self.assertEqual(c.decode(BASE), ("nop", 2))
+
+
+class Configuration(unittest.TestCase):
+    def test_reject_before_mutation(self):
+        c = core_with(SPIN)
+        c.set_reg("r0", 42)
+        c.set_limit(2)
+        c.mmu(0x1000, 16, 0x2000, 4, 1, 2)
+        c.irq_setup(0x400, 60)
+        c.native_ipmask(0x80000)
+        before = c.snapshot()
+        for bad in (-1, 2**32):
+            for fn, args in (
+                    (c.get_reg, (bad,)), (c.set_reg, (bad, 17)), (c.code_alias, (bad, 2, 0)),
+                    (c.irq_setup, (bad, 60)), (c.irq_setup, (0, bad)), (c.irq_line, (bad, True)),
+                    (c.irq_config, (bad, True, 1)), (c.irq_config, (1, True, bad)),
+                    (c.native_ipmask, (bad,)), (c.native_tick, (bad,)), (c.native_p33, (bad,)),
+                    (c.native_p33_notify, (bad,)), (c.native_p33_reg, (bad,)),
+                    (c.tick_set, (bad, 0, 0, 0)), (c.mmu, (bad, 4, 0, 0, 0, 0))):
+                with self.subTest(fn=fn.__name__, args=args):
+                    with self.assertRaises(ValueError):
+                        fn(*args)
+                    self.assertEqual(c.snapshot(), before)
+        end = 2**32
+        for fn, args in (
+                (c.set_reg, (39, 1)), (c.set_limit, (-1,)), (c.set_limit, (2**64,)),
+                (c.set_skipped, (2**64,)), (c.ipmask_plain_set, (1 << 56,)),
+                (c.tick_set, (0, 0, 0, 2**64)), (c.native_tick, (end - 11,)),
+                (c.native_p33, (end - 255,)), (c.native_p33_notify, (1024,)),
+                (c.native_ipmask, (0, end)), (c.irq_setup, (end - 255, 0)),
+                (c.irq_setup, (0, 61)), (c.irq_line, (64, 1)), (c.irq_config, (1, 1, 8)),
+                (c.code_alias, (end - 2, 4, 0)), (c.code_alias, (0, 4, end - 2)),
+                (c.mmu, (end - 1, 2, 0, 1, 1, 0)), (c.mmu, (0, 2, end - 1, 1, 1, 0)),
+                (c.mmu, (0, 2, 1, 32, 1, 0)), (c.mmu, (0, 2, 1, 0, 65536, 0)),
+                (c.mmu, (0, 2, 1, 0, 1, 65536)), (c.mmu, (0, 2, 1, 1, 1, 0, end - 1))):
+            with self.subTest(fn=fn.__name__, args=args):
+                with self.assertRaises(ValueError):
+                    fn(*args)
+                self.assertEqual(c.snapshot(), before)
+        self.assertEqual(c.native_ipmask_addr, 0x80000)
+        self.assertEqual(c.run(4), 2)
+        c.set_limit(0)
+        self.assertEqual(c.run(4), 4)
+
+    def test_endpoints_and_disable(self):
+        c = emu.Core()
+        end = 2**32
+        c.set_reg(0, -1)
+        self.assertEqual(c.get_reg(0), end - 1)
+        c.set_reg("r0", end + 1)
+        self.assertEqual(c.r[0], 1)
+        c.set_limit(2**64 - 1)
+        c.code_alias(end - 2, 2, end - 2)
+        c.code_alias(0, 0, 0)
+        c.irq_setup(end - 256, 60)
+        c.irq_config(63, True, 7)
+        c.irq_line(63, 1)
+        c.irq_setup(0, 0, False)
+        c.native_tick(end - 12)
+        c.native_p33(end - 256)
+        c.native_p33_notify(1023)
+        c.mmu(end - 2, 2, end - 2, 1, 1, 0, end - 2)
+        c.mmu(0, 0, 0, 0, 0, 0)
+
+    def test_invalid_direct_c_mmu_preserves_state(self):
+        c = emu.Core()
+        c.mmu(0x4000, 64, 0x1000, 6, 1, 2)
+        before = c.snapshot()
+        for shift in (-1, 32, 256):
+            c.L.emu_mmu(c.c, 0, 2, 1, shift, 1, 0, 0)
+            self.assertEqual(c.snapshot(), before)
