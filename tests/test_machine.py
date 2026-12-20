@@ -205,3 +205,46 @@ class Native(unittest.TestCase):
             m.mmu_regs.write(4, 4, 0x100)
             m.core.set_reg(0, VIRT)
             self.assertEqual(m.step().reason, "fault")
+
+    def test_mmu_split_physical_word(self):
+        for native in ((), ("mmu",)):
+            for second in ("ram", "missing", "rom", "alias"):
+                with self.subTest(native=native, second=second):
+                    m = AC695N(STORE + LOAD, base=BASE, native=native)
+                    m.map_ram(0x40000, 2)
+                    m.dma_write(0x40000, b"ab")
+                    if second == "ram":
+                        m.map_ram(0x40002, 2)
+                    elif second == "rom":
+                        m.map_rom(0x40002, b"cd")
+                    elif second == "alias":
+                        m.map_ram(0x50000, 2)
+                        m.alias(0x40002, 0x50000)
+                    m.dma_write(0x100, bytes.fromhex("0028"))
+                    m.mmu_regs.write(4, 4, 0x100)
+                    m.core.set_reg(0, VIRT)
+                    m.core.set_reg(1, 0x12345678)
+                    m.core.set_reg(2, 99)
+
+                    def fault():
+                        before = m.snapshot()
+                        result = m.step()
+                        self.assertEqual((result.reason, result.steps), ("fault", 0))
+                        self.assertIn(f"{VIRT:08x}", m.core.error)
+                        self.assertIsInstance(m.core.mmio_error, ValueError)
+                        self.assertEqual((m.core.r[2], m.dma_read(0x40000, 2)), (99, b"ab"))
+                        m.restore(before)
+
+                    if second in ("missing", "rom"):
+                        fault()
+                        m.core.pc = BASE + len(STORE)
+                        if second == "missing":
+                            fault()
+                        else:
+                            self.assertEqual(m.step().steps, 1)
+                            self.assertEqual(m.core.r[2], 0x64636261)
+                    else:
+                        self.assertEqual(m.run(2).steps, 2, m.core.error)
+                        self.assertEqual(m.dma_read(0x40000, 2), b"\x78\x56")
+                        self.assertEqual(m.dma_read(0x40002, 2), b"\x34\x12")
+                        self.assertEqual(m.core.r[2], 0x12345678)

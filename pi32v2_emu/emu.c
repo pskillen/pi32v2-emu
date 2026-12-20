@@ -267,12 +267,15 @@ static inline int native_wr(emu_t *c, uint32_t a, uint32_t n, uint64_t v) {
     return 0;
 }
 
+/* Only flat accesses consume the translated address. On a split or refused
+ * transfer, dispatch the original virtual access so the callback can validate
+ * every byte before committing a write. */
 static uint64_t rdn(emu_t *c, uint32_t a, uint32_t n) {
-    a = mmu_xlate(c, a, n);
-    region_t *r = find(c, a, n);
+    uint32_t flat = mmu_xlate(c, a, n);
+    region_t *r = find(c, flat, n);
     if (r) {
         uint64_t v = 0;
-        memcpy(&v, r->buf + (a - r->base), n);
+        memcpy(&v, r->buf + (flat - r->base), n);
         return v;
     }
     uint64_t v = 0;
@@ -286,11 +289,11 @@ static uint64_t rdn(emu_t *c, uint32_t a, uint32_t n) {
 }
 
 static void wrn(emu_t *c, uint32_t a, uint32_t n, uint64_t v) {
-    a = mmu_xlate(c, a, n);
-    region_t *r = find(c, a, n);
+    uint32_t flat = mmu_xlate(c, a, n);
+    region_t *r = find(c, flat, n);
     if (r && r->writable) {
-        memcpy(r->buf + (a - r->base), &v, n);
-        invalidate(r, a, n);
+        memcpy(r->buf + (flat - r->base), &v, n);
+        invalidate(r, flat, n);
         return;
     }
     if (!r && native_wr(c, a, n, v))
