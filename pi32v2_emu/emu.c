@@ -819,7 +819,7 @@ static uint64_t run(emu_t *c, uint64_t n, uint32_t *trace, int machine, int slee
         step(c, trace ? trace + EMU_TRACE_WORDS * (c->steps - start) : NULL);
         if (c->idle) {
             c->idle = 0;
-            if (c->irq_on && irq_requests(c) && irq_try(c))
+            if (!machine && c->irq_on && irq_requests(c) && irq_try(c))
                 continue;           /* a deliverable source wakes it at once */
             c->status = EMU_IDLE;
             snprintf(c->err, sizeof c->err, "idle at %08x", c->sr[15]);

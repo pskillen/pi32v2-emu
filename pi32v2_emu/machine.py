@@ -168,7 +168,8 @@ class Machine:
     def step(self, **kwargs):
         return self.run(1, **kwargs)
 
-    def run(self, budget, *, until=None, trace=False):
+    def run(self, budget, *, until=None, trace=False, idle_jumps=10000):
+        _unsigned(idle_jumps, 64)
         _unsigned(budget, 64)
         end = _unsigned(until, 64) if until is not None else 2**64 - 1
         rows = [] if trace else None
@@ -181,6 +182,7 @@ class Machine:
             if self.core.steps - start >= budget:
                 reason = "budget"
                 break
+            entries = self.core.get_reg("irq_entries") if self._sleeping else None
             done = self.core._machine_step(self._sleeping, rows)
             status = self.core.status
             if status == IDLE:
@@ -190,10 +192,14 @@ class Machine:
                 if event is None and until is None:
                     reason = "idle"
                     break
+                if not idle_jumps:
+                    reason = "idle_limit"
+                    break
+                idle_jumps -= 1
                 self._skipped += (min(event, end) if event is not None else end) - self.now
                 self.core.set_skipped(self._skipped)
                 continue
-            if status == BREAK or done:
+            if status == BREAK or done or (self._sleeping and entries != self.core.get_reg("irq_entries")):
                 self._sleeping = False
             if not done:
                 reason = {BREAK: "break", FAULT: "fault", STOPPED: "stop"}.get(status, "limit")
