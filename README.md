@@ -230,3 +230,26 @@ The demo compares reference peripherals with explicit `native=("tick", "ipmask",
 Only P33 is actively exercised among those accelerators by the square program. GPIO,
 SPI and pin devices use the same Python callbacks in both modes. These inferred models
 support deterministic tests without claiming electrical or cycle accuracy.
+
+## Reproduce the source preview
+
+This private preview has a provisional API. Independent compiler comparisons and downstream compatibility testing (M6) remain open. The demonstrations check synthetic instruction streams and inferred device behaviour. They cannot establish physical timing, display or radio accuracy.
+
+Use a trusted, stationary checkout at the repository root with the offline install prerequisites above, pip and a writable, executable /tmp. Have cc on PATH. After provisioning, these commands need no network.
+
+```sh
+make dist
+sha256sum dist/pi32v2-emu.tar.gz
+tar tzf dist/pi32v2-emu.tar.gz
+make check-dist
+```
+
+Both targets rebuild the same local archive and print its SHA-256. Record the printed source commit separately. [preview.py](preview.py) lists each file and writes sorted regular files with fixed ownership, mode and epoch timestamps using USTAR and gzip level 9. Compare bytes with the same Python and zlib versions. Git checkouts require the listed contents to match HEAD and reject inventory drift in HEAD or the index. Only the workflow and ignore rules stay checkout-only. Commit reviewed changes before exporting. Ignored build products and untracked files are never selected. In a fresh unpack the same targets work without Git, checking required files and round-trip consistency. Verify the expected hash separately before using received source.
+
+The check validates exact archive bytes, member types, paths and contents before writing into a fresh directory. It re-exports there, runs the tests and four demos, installs offline into a separate directory and repeats with isolated Python and a second empty build cache. Compare the two generated C hashes and look for two successful test summaries. Expected rejection messages come from disposable negative tests. A missing table or test fails with “missing required regular file”, a new tracked path with “review tracked paths”, and a missing compiler with a file lookup error for cc.
+
+### Write a mandatory test
+
+Use unittest in tests, following [test_routine.py](tests/test_routine.py). Encode an original short guest, set an explicit execution budget and check both the return value and observable side effects. Include a failing input and check its precise stop reason. For example, the routine demo checks overflow in memory and times out a self-loop. Add each new module to the required list in tests/run.py and its path to FILES in preview.py. Run make check before committing and make check-dist afterward. Skips fail the suite.
+
+Keep tests and examples source-only. Use invented input bytes and synthetic device state. Keep dumps, firmware, keys, personal data, proprietary tools and generated artefacts out of the tree. See [NOTICE.md](NOTICE.md) for GPLv3 project provenance and the pinned CC0 instruction table.
