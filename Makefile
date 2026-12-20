@@ -21,3 +21,10 @@ demo-machine:
 .PHONY: demo-mini
 demo-mini:
 	$(PYTHON) -I examples/mini.py
+
+.PHONY: dist check-dist
+dist:
+	$(PYTHON) -I preview.py
+
+check-dist:
+	$(PYTHON) -I preview.py --check
