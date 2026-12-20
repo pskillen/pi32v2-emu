@@ -29,6 +29,16 @@ enum {
 enum { EMU_OK = 0, EMU_FAULT = 1, EMU_STOPPED = 2, EMU_IDLE = 3, EMU_BREAK = 4 };
 
 #define EMU_MAX_BREAKPOINTS 32
+#define EMU_MAX_COUNTED_LOOPS 8
+
+/* Optional emu_run acceleration for a registered nop, decrement, branch-back trip.
+ * Add returns 0 (including duplicates), -1 for invalid code/address or capacity.
+ * Delete returns 0 or -1 if absent. These host settings survive reset and load.
+ * The diagnostic counts elided instructions since allocation, outside snapshots. */
+int emu_add_counted_loop(emu_t *c, uint32_t head);
+int emu_del_counted_loop(emu_t *c, uint32_t head);
+void emu_clear_counted_loops(emu_t *c);
+uint64_t emu_accelerated_steps(emu_t *c);
 
 /* Words per step written by emu_run's trace: pc, r0..r15, sp, rets, psr (the state before the step). */
 #define EMU_TRACE_WORDS 20

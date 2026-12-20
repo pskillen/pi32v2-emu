@@ -16,6 +16,7 @@ REG.update({"pc": 32, "mult_addr": 33, "rep_count": 34, "cres": 35, "swi_pending
 TRACE_WORDS = 20            # pc, r0..r15, sp, rets, psr
 OK, FAULT, STOPPED, IDLE, BREAK = 0, 1, 2, 3, 4
 MAX_BREAKPOINTS = 32
+MAX_COUNTED_LOOPS = 8
 F_PAIR, F_OPAQUE, F_BLOCK, F_REP, F_PCODE_C, F_RULE = 1, 2, 4, 8, 16, 32
 
 MMIO_FN = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_int,
@@ -38,6 +39,8 @@ def lib():
             "emu_poke": (i, [p, u32, ctypes.c_char_p, u32]), "emu_peek": (i, [p, u32, ctypes.c_char_p, u32]),
             "emu_set_mmio": (None, [p, MMIO_FN, p]),
             "emu_get": (u32, [p, i]), "emu_set": (None, [p, i, u32]),
+            "emu_add_counted_loop": (i, [p, u32]), "emu_del_counted_loop": (i, [p, u32]),
+            "emu_clear_counted_loops": (None, [p]), "emu_accelerated_steps": (u64, [p]),
             "emu_machine_step": (u64, [p, i, ctypes.POINTER(u32)]),
             "emu_run": (u64, [p, u64, ctypes.POINTER(u32)]), "emu_request_stop": (None, [p]),
             "emu_status": (i, [p]), "emu_error": (ctypes.c_char_p, [p]), "emu_steps": (u64, [p]),
@@ -283,6 +286,37 @@ class Core:
         _unsigned(enable, 1)
         _unsigned(prio, 3)
         self.L.emu_irq_config(self.c, idx, int(bool(enable)), prio)
+
+    @property
+    def counted_loops(self):
+        return self._options.get("counted_loops", ())
+
+    def add_counted_loop(self, head):
+        """Register a flat nop/decrement/bnez loop, rechecked on every visit."""
+        _range(head, 6)
+        if self.L.emu_add_counted_loop(self.c, head):
+            raise ValueError(f"invalid counted loop at {head:#x} or more than {MAX_COUNTED_LOOPS} heads")
+        self._options["counted_loops"] = tuple(sorted(set(self.counted_loops) | {int(head)}))
+
+    def del_counted_loop(self, head):
+        _range(head)
+        if self.L.emu_del_counted_loop(self.c, head):
+            return False
+        remaining = tuple(h for h in self.counted_loops if h != head)
+        if remaining:
+            self._options["counted_loops"] = remaining
+        else:
+            del self._options["counted_loops"]
+        return True
+
+    def clear_counted_loops(self):
+        self.L.emu_clear_counted_loops(self.c)
+        self._options.pop("counted_loops", None)
+
+    @property
+    def accelerated_steps(self):
+        """Cumulative instructions elided, including across reset and restore."""
+        return self.L.emu_accelerated_steps(self.c)
 
     # breakpoints and snapshots
     def add_breakpoint(self, addr):

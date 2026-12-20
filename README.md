@@ -80,11 +80,34 @@ assert cpu.step() == 1 and cpu.get_reg("r0") == 12
 - Interrupts start disabled. Use `irq_setup(vector_base, swi_base)`, `irq_config(index, enable, priority)` and `irq_line(index, level)`. See [entry and gate rules](pi32v2_emu/emu.h) and [synthetic handlers](tests/test_core.py).
 - `snapshot()` and `restore(data)` (also `save` and `load`) cover CPU state and writable memory. Python verifies the build key, ordered layout, read-only image, configuration and payload checksum before calling the size-checked C restore. Writable code reverts with RAM. Breakpoints, host limits, external time and callback state stay with the host. The bytes are local to a compatible build. Use trusted inputs only and one thread per core.
 
+### Optional counted loops
+
+For a known loop in flat memory, call `cpu.add_counted_loop(head)` after loading its code. No heads are enabled by default. The exact sequence is three 16-bit instructions, using the same register from r0 to r7 throughout.
+
+```python
+from pi32v2_emu import Core
+from pi32v2_emu.encoding import enc
+
+cpu = Core()
+cpu.map(0, 6)
+cpu.poke(0, enc("nop") + enc("add.ri.neg7", r=3, n=127) + enc("bnez", r=3, n=253))
+cpu.add_counted_loop(0)
+cpu.set_reg("r3", 100)
+assert cpu.run(300) == 300 and cpu.pc == 6
+assert cpu.accelerated_steps > 0
+```
+
+The addition decrements the counter modulo 2³². The branch returns six bytes from its end when the result is nonzero. An initial zero therefore takes 2³² trips to exit. Supply a bounded budget as usual. Registration accepts up to eight distinct even heads, including zero. All six bytes must fit one flat region and the fall-through address must fit 32 bits. Invalid code, addresses and capacity overflow raise ValueError. Re-registering a valid head is harmless. Inspect `counted_loops`, use `del_counted_loop(head)` (False if absent) or `clear_counted_loops()`. The set survives reset and must match for Python snapshot restore.
+
+At each registered head, `Core.run` checks live bytes again, so modified code runs normally unless it still matches a supported loop. It only batches whole trips within the remaining budget and absolute limit. The last trip in each batch runs normally to set flags and PC. Tracing, breakpoints inside the loop, code redirection within it, repeat and conditional contexts, enabled pending IRQs and active handlers prevent batching. Machine keeps its single-instruction scheduling. For an external scheduler, bound each call by the next event.
+
+The host diagnostic `accelerated_steps` counts instructions elided over the Core's lifetime, including across reset and restore. Guest steps and time still include them. A pending stop is checked before a batch. A stop arriving during one can wait up to 3,072 guest instructions for the next poll, possibly in the next run. Only the stop request can be sent concurrently. Keep other operations on one thread.
+
 ## Coverage and limits
 
 `forms()` lists all 1,165 table forms with flags and translation diagnostics. Tests decode and re-encode 6,093 examples. The generator handles 554 forms. Of the 611 flagged opaque, the interpreter also handles stm.pre1 and ldm.pre1 and treats trigger as a no-op. The other 608 fault with a form ID and address. These counts describe dispatch coverage. They do not establish hardware accuracy. Interrupt behaviour is inferred, several cache operations are no-ops and timing is measured in steps.
 
-The C API retains optional register, interrupt mask, P33 and timer hooks, off by default. AC695N selects individual hooks explicitly. There is no loop acceleration. There is no sandbox or hardware access.
+The C API retains optional register, interrupt mask, P33 and timer hooks, off by default. AC695N selects individual hooks explicitly. There is no sandbox or hardware access.
 
 See [licensing and table provenance](NOTICE.md).
 
