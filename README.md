@@ -1,6 +1,6 @@
 # pi32v2-emu
 
-Run small JieLi pi32v2 programs from Python. The interpreter currently models the CPU. A routine runner, peripherals and a board model are future work.
+Run small JieLi pi32v2 programs from Python. The interpreter currently models the CPU. Peripherals and a board model are future work.
 
 ## Try it
 
@@ -15,6 +15,47 @@ make demo-cpu
 [The demo](examples/cpu.py) runs three hand-encoded instructions twice, restoring the same initial state before each run. Both runs end at PC 0x1006 after three steps with r0 equal to 12.
 
 For use outside this checkout, run `python3 -m pip install .` in a virtual environment. For an offline install with setuptools (65+) and wheel already available, add `--no-build-isolation --no-index`. The package ships source. The first Core construction builds a shared library in `~/.cache/pi32v2_emu`. Set `PI32V2_EMU_BUILD` before import to choose another trusted, writable cache. The build key covers sources, compiler version, CC, CFLAGS, Python version and architecture. Use a fresh cache after system library changes.
+
+## Test a routine
+
+[The routine demo](examples/routine.py) builds a tiny program using the bundled encoder. It adds two words, writes the result through a pointer in r2 and returns it in r0. Run `make demo-routine` to see both calls and two expected errors.
+
+```text
+sum(5, 7) expected=12 actual=12 mem[0x2000]=12 pc=0x4000 steps=3
+0x1000(4294967295, 2) expected=1 actual=1 mem[0x2000]=1 pc=0x4000 steps=3
+spin: timeout at pc=0x1006 after 5 steps
+missing: unknown symbol at pc=0x1000 after 0 steps
+```
+
+To check the failure path, change `add.rrr` to `sub.rrr` in a scratch copy of the demo. The first comparison exits unsuccessfully with the guest PC at the return trap.
+
+```text
+sum(5, 7) expected=12 actual=4294967294 mem[0x2000]=4294967294 pc=0x4000 steps=3
+```
+
+### Use your build
+
+Export a contiguous flat image from your linked program. Use the runtime address of its first byte as `base`. Copy absolute routine addresses from the link map, keeping only functions in that image. For example, a function at byte offset 0x20 from base 0x1000 goes at 0x1020. Supply a name-to-integer mapping or use `parse_symbols` with one ASCII identifier and one 0x-prefixed address per line. Blank lines and # comments are allowed. Duplicate names in text fail. Entry and targets must be even and in the image. Check instruction boundaries yourself.
+
+```python
+from pathlib import Path
+from pi32v2_emu import Program, parse_symbols
+
+p = Program(Path("code.bin").read_bytes(), base=0x1000, entry=0x1020,
+            ram=[(0x8000, 0x1000)], stack=(0x8800, 0x800), sentinel=0x4000,
+            symbols=parse_symbols("sum 0x1020"))
+start = p.core.snapshot()
+assert p.call("sum", 5, 7, 0x8000, budget=100) == 12
+assert p.core.peek(0x8000, 4) == bytes.fromhex("0c 00 00 00")
+p.core.restore(start)
+assert p.call(None, -1, 2, 0x8000) == 1
+```
+
+- Program owns a fresh Core with PC at entry, read-only image bytes and zeroed writable RAM. Each RAM pair is (base, byte count). Initialise required data with `core.poke`. Resolve relocations, startup dependencies and external calls yourself. Use plain flat memory with interrupts disabled and keep the layout fixed.
+- This tests a limited integer convention. Call a symbol, absolute address or the entry (None). Up to four Python integers go into r0–r3 modulo 2³². The result is unsigned r0. SP starts at base plus byte count of the downward-growing stack, a word-aligned subrange of one RAM region. Stack bounds are checked at setup only. Provide enough space for guest pushes.
+- Each call sets PC, SP, RETS and supplied registers. Other registers, guest control state and memory persist. Restore a known snapshot between independent cases, especially after interrupted routines. Host limits, pending stop requests and breakpoints can affect execution.
+- RETS holds an unmapped even sentinel from 0 to 0x07fffffe. Any transfer there counts as return, including a direct jump or the last permitted step. The runner borrows an existing breakpoint there or temporarily adds one. A breakpoint on the target blocks entry. Other host breakpoints remain active.
+- The default budget is 10,000 steps. Catch `CallError` and inspect `target`, `pc`, `steps` and `reason` for unknown symbols (current PC), breakpoints, faults, idle, stop requests, an early absolute step limit or timeout. Exhausting the budget elsewhere counts as timeout even if another stop would trigger before the next instruction. Invalid layouts, numeric targets and arguments raise ValueError or TypeError.
 
 ## CPU interface
 
