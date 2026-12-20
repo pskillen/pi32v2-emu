@@ -1,0 +1,329 @@
+"""Synchronous GPIO, SPI and in-memory slaves."""
+from .machine import Device
+
+
+class JlGpio(Device):
+    """16 pins per port. A set direction bit means input."""
+
+    name = "gpio"
+    OUT, IN, DIR, PU, PD = 0x0, 0x4, 0x8, 0x10, 0x14
+
+    def __init__(self, ports=4):
+        self.regs = [[0] * 16 for _ in range(ports)]
+        self.inputs = {}
+        self.watchers = {}
+        self.parts = []                  # pin-driven models (keypad, RF chip) whose state snapshots carry
+        self.sources = {}                # input pin -> fn() giving its level now, or None (keypad matrix)
+
+    def watch(self, pin, fn):
+        self.watchers.setdefault(pin, []).append(fn)
+
+    def level(self, pin):
+        r = self.regs[pin >> 4]
+        bit = 1 << (pin & 15)
+        if not r[self.DIR >> 2] & bit:
+            return int(bool(r[self.OUT >> 2] & bit))
+        if pin in self.sources:
+            v = self.sources[pin]()
+            if v is not None:
+                return v
+        if pin in self.inputs:
+            return self.inputs[pin]
+        if r[self.PD >> 2] & bit and not r[self.PU >> 2] & bit:
+            return 0
+        return 1
+
+    def read(self, off, size):
+        port, reg = off // 0x40, (off % 0x40) & ~3
+        if reg == self.IN:
+            return sum(self.level(16 * port + b) << b for b in range(16))
+        return self.regs[port][reg >> 2]
+
+    def write(self, off, size, value):
+        port, reg = off // 0x40, (off % 0x40) & ~3
+        # only watched pins call anyone, and level() has no side effects: the others need not be evaluated
+        pins = [p for p in range(16 * port, 16 * port + 16) if p in self.watchers]
+        old = [self.level(p) for p in pins]
+        self.regs[port][reg >> 2] = value & 0xFFFF
+        for p, was in zip(pins, old):
+            new = self.level(p)
+            if new != was:
+                for fn in self.watchers[p]:
+                    fn(new)
+
+    def save(self):
+        return [list(r) for r in self.regs], dict(self.inputs), [p.save() for p in self.parts]
+
+    def load(self, state):
+        regs, inputs, parts = state
+        self.regs = [list(r) for r in regs]
+        self.inputs = dict(inputs)
+        for p, st in zip(self.parts, parts):
+            p.load(st)
+
+
+class JlSpi(Device):
+    """Synchronous byte and DMA transfers. Selected responses are ANDed."""
+
+    name = "spi"
+    DONE, CLR, RX = 1 << 15, 1 << 14, 1 << 12
+
+    def __init__(self, slaves=()):
+        self.slaves = list(slaves)
+        self.con = self.baud = self.buf = self.adr = self.cnt = 0
+        self.bytes = 0                       # bytes clocked, for tests and logs
+
+    def _xfer(self, out):
+        self.bytes += 1
+        got = 0xFF
+        for s in self.slaves:
+            if s.selected:
+                got &= s.xfer(out)
+        return got
+
+    def read(self, off, size):
+        return {0x0: self.con, 0x4: self.baud, 0x8: self.buf, 0xC: self.adr, 0x10: self.cnt}.get(off & ~3, 0)
+
+    def write(self, off, size, value):
+        reg = off & ~3
+        value &= 0xFFFFFFFF
+        if reg == 0x0:
+            done = 0 if value & self.CLR else self.con & self.DONE
+            self.con = (value & ~(self.DONE | self.CLR)) | done
+        elif reg == 0x4:
+            self.baud = value
+        elif reg == 0x8:
+            self.buf = self._xfer(0xFF if self.con & self.RX else value & 0xFF)
+            self.con |= self.DONE
+        elif reg == 0xC:
+            self.adr = value
+        elif reg == 0x10:
+            if value > 1 << 20:
+                raise ValueError("SPI DMA exceeds 1 MiB")
+            if value:
+                self.h._dma(self.adr, value, bool(self.con & self.RX))
+            self.cnt = value
+            if not value:
+                self.con |= self.DONE
+                return
+            if self.con & self.RX:
+                data = bytes(self._xfer(0xFF) for _ in range(value))
+                self.h.dma_write(self.adr, data)
+            else:
+                data = self.h.dma_read(self.adr, value)
+                for byte in data:
+                    self._xfer(byte)
+            self.con |= self.DONE
+
+    def save(self):
+        return (self.con, self.baud, self.buf, self.adr, self.cnt, self.bytes), [s.save() for s in self.slaves]
+
+    def load(self, state):
+        (self.con, self.baud, self.buf, self.adr, self.cnt, self.bytes), slaves = state
+        for s, st in zip(self.slaves, slaves):
+            s.load(st)
+
+
+class SpiNor:
+    """Byte-addressed NOR. Program and erase transactions commit on deselect."""
+
+    def __init__(self, data, jedec):
+        if not isinstance(data, bytearray) or not len(data) or len(data) % 65536:
+            raise ValueError("expected whole 64 KiB NOR blocks")
+        self.data = data
+        self.jedec = jedec
+        self.selected = False
+        self.cmd = []
+        self.wel = 0
+        self.unknown = {}
+        self.log = []                      # (op, addr, length) per command, when cs rises
+        self.writes = []                   # (op, start, end) of every program and erase that took effect
+        self.on_write = None               # fn(op, start, end), called for each of them
+
+    def cs(self, level):
+        """Chip-select level (active low)."""
+        sel = not level
+        if self.selected and not sel:
+            self._end()
+        if sel and not self.selected:
+            self.cmd = []
+        self.selected = sel
+
+    def _addr(self):
+        c = self.cmd
+        return ((c[1] << 16) | (c[2] << 8) | c[3]) % len(self.data)
+
+    def xfer(self, b):
+        c = self.cmd
+        c.append(b)
+        op = c[0]
+        n = len(c)
+        if op in (0x03, 0x0B):
+            first = 4 if op == 0x03 else 5
+            if n > first:
+                return self.data[(self._addr() + n - first - 1) % len(self.data)]
+            return 0xFF
+        if op == 0x9F and n > 1:
+            return (self.jedec >> (8 * (3 - (n - 1)))) & 0xFF if n <= 4 else 0xFF
+        if op == 0x05 and n > 1:
+            return self.wel << 1
+        if op == 0xAB and n > 4:
+            return self.jedec & 0xFF
+        if n == 1 and op not in (0x03, 0x0B, 0x9F, 0x05, 0x02, 0x06, 0x04, 0x20, 0x52, 0xD8, 0x60, 0xC7, 0xAB,
+                                 0x81):
+            self.unknown[op] = self.unknown.get(op, 0) + 1
+        return 0xFF
+
+    def _end(self):
+        c = self.cmd
+        if not c:
+            return
+        op = c[0]
+        if op == 0x06:
+            self.wel = 1
+        elif op == 0x04:
+            self.wel = 0
+        elif op in (0x81, 0x20, 0x52, 0xD8) and len(c) >= 4 and self.wel:
+            size = {0x81: 0x100, 0x20: 0x1000, 0x52: 0x8000, 0xD8: 0x10000}[op]
+            a = self._addr() & ~(size - 1)
+            self.data[a:a + size] = b"\xFF" * size
+            self._wrote(op, a, a + size)
+            self.wel = 0
+        elif op in (0x60, 0xC7) and self.wel:
+            self.data[:] = b"\xFF" * len(self.data)
+            self._wrote(op, 0, len(self.data))
+            self.wel = 0
+        elif op == 0x02:
+            if len(c) > 4 and self.wel:
+                a, n = self._addr(), len(c) - 4
+                page = a & ~0xFF
+                for i, byte in enumerate(c[4:]):
+                    self.data[page | ((a + i) & 0xFF)] &= byte
+                if (a & 0xFF) + n > 0x100:
+                    a, n = a & ~0xFF, 0x100
+                self._wrote(op, a, a + n)
+            self.wel = 0
+        self.log.append((op, self._addr() if len(c) >= 4 else None, len(c)))
+        if len(self.log) > 1000:
+            del self.log[:500]
+        self.cmd = []
+
+    def _wrote(self, op, start, end):
+        self.writes.append((op, start, end))
+        if self.on_write:
+            self.on_write(op, start, end)
+
+    def save(self):
+        return bytes(self.data), self.selected, list(self.cmd), self.wel, list(self.writes), self.log[:], self.unknown.copy()
+
+    def load(self, state):
+        data, self.selected, cmd, self.wel, writes, self.log, self.unknown = state
+        self.data[:] = data
+        self.cmd = list(cmd)
+        self.writes = list(writes)
+
+
+class Lcd:
+    """Fixed-orientation LCD with a column offset and MSB-first RGB565 data."""
+
+    W = H = 128
+
+    def __init__(self, x_offset=0x20):
+        self.x_offset = x_offset
+        self.frame = [0] * (self.W * self.H)
+        self.selected = False
+        self.data = 1
+        self.cmd = None
+        self.params = []
+        self.cols = (x_offset, 0x7F + x_offset)
+        self.rows = (0, 0x7F)
+        self.cur = None
+        self.hi = None
+        self.pixels = 0
+        self.commands = {}
+        self.writes = 0                          # memory-write commands seen
+
+    def cs(self, level):
+        self.selected = not level
+
+    def dc(self, level):
+        self.data = 1 if level else 0
+
+    def xfer(self, b):
+        if not self.data:
+            self.cmd, self.params, self.hi = b, [], None
+            self.commands[b] = self.commands.get(b, 0) + 1
+            if b == 0x2C:
+                self.writes += 1
+                self.cur = (self.cols[0], self.rows[0])
+            return 0xFF
+        if self.cmd in (0x2A, 0x2B):
+            if len(self.params) == 4:
+                return 0xFF
+            self.params.append(b)
+            if len(self.params) == 4:
+                p = self.params
+                rng = ((p[0] << 8) | p[1], (p[2] << 8) | p[3])
+                if self.cmd == 0x2A:
+                    self.cols = rng
+                else:
+                    self.rows = rng
+        elif self.cmd == 0x2C and self.cur is not None:
+            if self.hi is None:
+                self.hi = b
+                return 0xFF
+            self._pixel((self.hi << 8) | b)
+            self.hi = None
+        return 0xFF
+
+    def _pixel(self, v):
+        c, r = self.cur
+        x = c - self.x_offset
+        if 0 <= x < self.W and 0 <= r < self.H:
+            self.frame[r * self.W + x] = v
+        self.pixels += 1
+        c += 1
+        if c > self.cols[1]:
+            c, r = self.cols[0], r + 1
+            if r > self.rows[1]:
+                r = self.rows[0]
+        self.cur = (c, r)
+
+    def rgb(self):
+        """The frame as 8-bit RGB rows."""
+        out = []
+        for y in range(self.H):
+            row = bytearray()
+            for v in self.frame[y * self.W:(y + 1) * self.W]:
+                r, g, b = v >> 11, (v >> 5) & 0x3F, v & 0x1F
+                row += bytes(((r << 3) | (r >> 2), (g << 2) | (g >> 4), (b << 3) | (b >> 2)))
+            out.append(bytes(row))
+        return out
+
+    def png(self, scale=1):
+        """The frame as PNG bytes (pure Python: zlib and struct), each pixel `scale` x `scale`."""
+        if type(scale) is not int or not 1 <= scale <= 16:
+            raise ValueError("expected scale 1..16")
+        import struct
+        import zlib
+        rows = []
+        for row in self.rgb():
+            wide = b"".join(row[i:i + 3] * scale for i in range(0, len(row), 3))
+            rows += [b"\0" + wide] * scale
+
+        def chunk(kind, data):
+            return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+        hdr = struct.pack(">IIBBBBB", self.W * scale, self.H * scale, 8, 2, 0, 0, 0)
+        return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", hdr) + chunk(b"IDAT", zlib.compress(b"".join(rows), 9))
+                + chunk(b"IEND", b""))
+
+    def save(self):
+        return (list(self.frame), self.selected, self.data, self.cmd, list(self.params), self.cols, self.rows,
+                self.cur, self.hi, self.pixels, dict(self.commands), self.writes)
+
+    def load(self, state):
+        (frame, self.selected, self.data, self.cmd, params, self.cols, self.rows, self.cur, self.hi, self.pixels,
+         commands, self.writes) = state
+        self.frame = list(frame)
+        self.params = list(params)
+        self.commands = dict(commands)
