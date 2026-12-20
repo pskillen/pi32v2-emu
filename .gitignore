@@ -1,2 +1,6 @@
-/tmp
-/.claude/worktrees/
+__pycache__/
+*.egg-info/
+build/
+dist/
+*.so
+pi32v2_gen.c
