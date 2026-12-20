@@ -256,7 +256,7 @@ support deterministic tests without claiming electrical or cycle accuracy.
 
 ## Reproduce the source preview
 
-This private preview has a provisional API. Independent compiler comparisons and downstream compatibility testing (M6) remain open. The demonstrations check synthetic instruction streams and inferred device behaviour. They cannot establish physical timing, display or radio accuracy.
+This developer preview has a provisional API. CI checks Python 3.11 through 3.14 on Linux with GCC. Independent compiler comparisons remain open. Test your own programs before relying on instruction coverage or device behaviour. The demonstrations check synthetic instruction streams and inferred device behaviour. They cannot establish physical timing, display or radio accuracy.
 
 Use a trusted, stationary checkout at the repository root with the offline install prerequisites above, pip and a writable, executable /tmp. Have cc on PATH. After provisioning, these commands need no network.
 
@@ -275,4 +275,4 @@ The check validates exact archive bytes, member types, paths and contents before
 
 Use unittest in tests, following [test_routine.py](tests/test_routine.py). Encode an original short guest, set an explicit execution budget and check both the return value and observable side effects. Include a failing input and check its precise stop reason. For example, the routine demo checks overflow in memory and times out a self-loop. Add each new module to the required list in tests/run.py and its path to FILES in preview.py. Run make check before committing and make check-dist afterward. Skips fail the suite.
 
-Keep tests and examples source-only. Use invented input bytes and synthetic device state. Keep dumps, firmware, keys, personal data, proprietary tools and generated artefacts out of the tree. See [NOTICE.md](NOTICE.md) for GPLv3 project provenance and the pinned CC0 instruction table.
+Contribute original project code under GPL-3.0-only. Include a small reproducible test with bug reports and fixes. Keep tests and examples source-only. Use invented input bytes and synthetic device state. Keep dumps, firmware, keys, personal data, proprietary tools and generated artefacts out of the tree. See [NOTICE.md](NOTICE.md) for GPLv3 project provenance and the pinned CC0 instruction table.
