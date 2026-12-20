@@ -1,6 +1,6 @@
 # pi32v2-emu
 
-Run small JieLi pi32v2 programs from Python. The interpreter currently models the CPU. Peripherals and a board model are future work.
+Run small JieLi pi32v2 programs from Python. Use the CPU alone or wire devices to a deterministic machine. The AC695N model includes timers and selected peripherals.
 
 ## Try it
 
@@ -10,6 +10,7 @@ Use little-endian Linux, Python 3.11 or newer, GNU make and GCC with libc and li
 make build
 make check
 make demo-cpu
+make demo-machine
 ```
 
 [The demo](examples/cpu.py) runs three hand-encoded instructions twice, restoring the same initial state before each run. Both runs end at PC 0x1006 after three steps with r0 equal to 12.
@@ -51,7 +52,7 @@ p.core.restore(start)
 assert p.call(None, -1, 2, 0x8000) == 1
 ```
 
-- Program owns a fresh Core with PC at entry, read-only image bytes and zeroed writable RAM. Each RAM pair is (base, byte count). Initialise required data with `core.poke`. Resolve relocations, startup dependencies and external calls yourself. Use plain flat memory with interrupts disabled and keep the layout fixed.
+- Program owns a fresh Core with PC at entry, read-only image bytes and zeroed writable RAM. Each RAM pair is (base, byte count). Initialise required data with `core.poke`. Resolve relocations, startup dependencies and external calls yourself. Use plain flat memory with interrupts disabled and keep the layout fixed. Changing Core mappings, adding MMIO callbacks or enabling address translation after construction can invalidate Program’s stack, image and return checks.
 - This tests a limited integer convention. Call a symbol, absolute address or the entry (None). Up to four Python integers go into r0–r3 modulo 2³². The result is unsigned r0. SP starts at base plus byte count of the downward-growing stack, a word-aligned subrange of one RAM region. Stack bounds are checked at setup only. Provide enough space for guest pushes.
 - Each call sets PC, SP, RETS and supplied registers. Other registers, guest control state and memory persist. Restore a known snapshot between independent cases, especially after interrupted routines. Host limits, pending stop requests and breakpoints can affect execution.
 - RETS holds an unmapped even sentinel from 0 to 0x07fffffe. Any transfer there counts as return, including a direct jump or the last permitted step. The runner borrows an existing breakpoint there or temporarily adds one. A breakpoint on the target blocks entry. Other host breakpoints remain active.
@@ -83,7 +84,7 @@ assert cpu.step() == 1 and cpu.get_reg("r0") == 12
 
 `forms()` lists all 1,165 table forms with flags and translation diagnostics. Tests decode and re-encode 6,093 examples. The generator handles 554 forms. Of the 611 flagged opaque, the interpreter also handles stm.pre1 and ldm.pre1 and treats trigger as a no-op. The other 608 fault with a form ID and address. These counts describe dispatch coverage. They do not establish hardware accuracy. Interrupt behaviour is inferred, several cache operations are no-ops and timing is measured in steps.
 
-The C API retains optional register, interrupt mask, P33 and timer hooks, off by default. Device integration and loop acceleration are outside this CPU package. There is no sandbox or hardware access.
+The C API retains optional register, interrupt mask, P33 and timer hooks, off by default. AC695N selects individual hooks explicitly. There is no loop acceleration. There is no sandbox or hardware access.
 
 See [licensing and table provenance](NOTICE.md).
 
@@ -95,3 +96,62 @@ Python rejects invalid configuration before changing the core. Boolean switches 
 - Both code alias ranges must fit. Zero size disables translation. The interrupt table spans 256 bytes. IRQ indices span 0–63, priorities 0–7 and the base of the four software IRQs 0–60.
 - MMU page shifts span 0–31. The valid bit and page mask are 16-bit fields. The virtual window, two-byte entries for all covered pages and all selectable physical pages must fit. A zero table address disables translation.
 - The optional P33 window spans 256 bytes with register indices 0–1023. The tick window spans 12 bytes with three unsigned 32-bit registers. IPMASK selects the word containing its address and stores seven backing bytes packed into an unsigned 56-bit value.
+
+## Machines
+
+[Run the timer guest](examples/machine.py) with `make demo-machine`. It programs TIMER1 and sleeps. The timer starts at clock 1 with a period of 10. At clock 11 the IRQ is pending. Two instructions acknowledge the timer and return at clock 13. Only five instructions ran.
+
+`Machine()` owns a fresh Core. Use `map_ram(base, size)`, `map_rom(base, image_bytes)` and `alias(base, target_base)` to create disjoint flat regions. Aliases share the whole target and its permissions. Use `core.poke` for initialization, including ROM. Device DMA through `dma_read(address, size)` and `dma_write(address, bytes)` must fit one flat region, with positive length and write permission for writes. Guest writes to ROM, gaps and refused accesses fault. Inspect `core.error` and `core.mmio_error` before continuing.
+
+Use `run(budget, until=None, trace=False, idle_jumps=10000)` or `step()` for one instruction. The result has reason, steps completed in this call, absolute now, pc and optional Core-format trace rows. Model time counts one clock per instruction or pair plus idle jumps. Device events run in registration order at each boundary, including the final one. A sleeping CPU advances to the next event or absolute deadline. Only a deliverable IRQ wakes it. Stops include
+
+- `time` at the deadline, then `budget` when no steps remain. Zero budget still processes due events.
+- `idle` when asleep without another event or deadline, and `idle_limit` when the jump allowance runs out.
+- `limit` for the Core absolute step limit, `stop` for a pending request, `break` before an instruction including the initial PC or IRQ handler, and `fault` on guest failure. Remove a breakpoint to continue.
+
+Set registers and host controls through `machine.core`. Leave execution, layout, MMIO dispatch, native configuration and restore to Machine. Keep runs small and single-threaded. There is no built-in mask ROM. To model a known call, set a breakpoint on its address, check the stop PC, perform a bounded host operation using DMA and set PC to the guest return address. Host operations cost zero clocks. Bound the total number of such calls separately.
+
+### Add a device
+
+```python
+from pi32v2_emu import Device, Machine
+
+class Alarm(Device):
+    deadline = None
+
+    def write(self, off, size, value):
+        if off or size != 4:
+            return False
+        self.h.set_irq(7, False)
+        self.deadline = self.h.now + value if value else None
+
+    def next_event(self):
+        return self.deadline
+
+    def tick(self):
+        self.deadline = None
+        self.h.set_irq(7, True)
+
+    def save(self):
+        return self.deadline
+
+    def load(self, state):
+        self.deadline = state
+
+machine = Machine()
+alarm = machine.add_device(0x1000, 4, Alarm())
+```
+
+Register each Device instance once. `attach` sets h and base. Reads take a byte offset and width and return an integer. Writes also take a value and return None. Return False to refuse either operation. `Plain()` is little-endian read-back storage. Use one producer per interrupt line. Return an absolute unsigned 64-bit deadline or None from `next_event`. A tick must clear or advance its own deadline beyond now. Keep callbacks bounded, avoid reentry, and schedule other devices strictly in the future.
+
+`snapshot()` returns an opaque handle valid only on its originating machine. Keep it alive for repeated `restore(handle)`. Handles hold CPU, writable memory, IRQ state, skipped time, sleep and device data. A foreign or malformed handle, changed device schema or configuration, changed image, Core layout, build or options fails before loading. There is no file format. Store all mutable state including deadlines in deepcopy-safe values from `save`. Supply fixed configuration through `config()` and bump `schema` when changing the state format. Trusted devices must accept their own saved state in `load` without raising, triggering callbacks or changing other devices. Host limits, breakpoints and observers stay attached. Restore clears stop requests. Host output already observed stays visible and can repeat on replay. UART history belongs to device state.
+
+### AC695N coverage
+
+`AC695N(image_bytes, base=..., entry=..., adc_values={3: 420}, efuse=None, native=())` maps a read-only program at a caller-selected address, defaulting entry to base. The caller sets up registers, stack, vectors and IRQ enables. These inferred conventions support synthetic tests, with no boot or cycle-accuracy guarantee.
+
+- RAM occupies 0 through 0x2ffff. Instruction fetches use its alias at 0x2000000. The vector table starts at 0x2bf00, software IRQs at 60. At CORE + 0x100 each four-bit IRQ field holds enable in bit 0 and priority above it. IPMASK lives at +0x1a8.
+- Model clock 48 MHz. TIMER0 polls, TIMER1 signals IRQ 5 at PRD. Clock source 2 halves the rate and the divider codes are 1, 4, 16, 64, 2, 8, 32 and 128. CON bit 14 clears pending. Core tick at +0xec signals IRQ 3 after PRD + 1 counts.
+- MMU_REGS + 4 selects a RAM table of 16-bit entries for 128-byte virtual pages. Bit 13 means valid and the low 13 bits select a flat page. Zero disables the table. Invalid accesses fault.
+- ADC completes immediately on IRQ 23 with synthetic channel values, default 512. UARTs 0–2 transmit immediately on IRQs 18–20 and keep the last 4096 bytes. P33 models three-byte serial frames, register watches, a reset counter and optional synthetic eFuse read bytes. No external I/O.
+- See [register addresses](pi32v2_emu/ac695n.py). Use aligned word transfers for control registers. Optional `native` names are `tick`, `ipmask`, `mmu` and `p33`. Native MMU reserves the low MiB for flat targets. Native P33 excludes eFuse and requires guest transfers for link access. Register watchers before taking snapshots. Native hooks also run during instruction tracing. Use the default Python models for observing MMIO. Plain storage stays in Python because a flat Core mapping would also allow instruction fetches.
