@@ -6,4 +6,4 @@ The upstream REUSE.toml covers isa/**. Git blob cdc515527a3efffcbadf78898e49aae0
 
 The AC695N models and device interfaces adapt GPL-3.0-only emulator work by Patrick Skillen.
 
-The Mini and bus models adapt GPL-3.0-only emulator work by Patrick Skillen.
+The bus models adapt GPL-3.0-only emulator work by Patrick Skillen.
