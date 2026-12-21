@@ -580,7 +580,10 @@ class JlUartRx(JlUart):
 
     def write(self, off, size, value):
         reg = off & ~3
-        if reg == 0x1c or (reg == 0 and value & 0x80):
+        if reg == 0 and value & 0x80:  # RDC latches even an empty DMA interval.
+            self.regs[0x28] = self.wp
+            self.wp = 0
+        elif reg == 0x1c:
             self.wp = 0
         super().write(off, size, value)
         if reg == 0:
