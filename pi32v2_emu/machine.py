@@ -240,9 +240,7 @@ class Machine:
                     spans.append((max(base, addr), min(end, addr + size)))
                 elif base <= addr < end:
                     off, dev = addr - base, mapped
-            if spans:
-                if dev is not self._fallback:
-                    return False
+            if spans and dev is self._fallback:
                 # The core handles full native words. Split only fallback
                 # transfers across an edge. Keep a single owner per byte.
                 if write:

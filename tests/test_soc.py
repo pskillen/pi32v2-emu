@@ -49,6 +49,63 @@ class Registers(unittest.TestCase):
         for bad in ({-1: 1}, {0: 256}):
             self.assertRaises(ValueError, soc.Bits, bad)
 
+    def test_first_address_across_plain(self):
+        for native in (False, True):
+            m = Machine()
+            m.map_rom(0, STORE + LOAD)
+            left = m.add_device(32, 2, Plain())
+            right = m.add_device(40, 2, Plain())
+            right.write(0, 2, 0xbeef)
+            m.set_fallback(Plain())
+            if native:
+                m.map_plain(34, 6)
+            transfer(m, 32, 0x12345678)
+            self.assertEqual(left.read(0, 4), 0x12345678)
+            self.assertEqual(transfer(m, 32), 0x12345678)
+            self.assertEqual(transfer(m, 34), 0)
+            if native:
+                self.assertEqual(m.dma_read(34, 2), bytes(2))
+            transfer(m, 38, 0xaabbccdd)
+            self.assertEqual(transfer(m, 38), 0xaabbccdd)
+            self.assertEqual(right.read(0, 2), 0xbeef)
+            if native:
+                self.assertEqual(m.dma_read(38, 2), b"\xdd\xcc")
+
+    def test_multiple_plain_spans(self):
+        m = Machine()
+        m.map_rom(0, STORE + LOAD)
+        m.set_fallback(Plain())
+        m.map_plain(34, 2)
+        m.map_plain(36, 2)
+        dev = m.add_device(32, 2, Plain())
+        transfer(m, 34, 0x11223344)
+        transfer(m, 33, 0x55667788)
+        self.assertEqual(transfer(m, 33), 0x55667788)
+        self.assertEqual(dev.read(1, 4), 0x55667788)
+        self.assertEqual(transfer(m, 34), 0x11223344)
+
+    def test_plain_crossing_guards(self):
+        for kind in ("ram", "rom", "alias", "overflow"):
+            m = Machine()
+            m.map_rom(0, STORE + LOAD)
+            m.set_fallback(Plain())
+            base = 2**32 - 4 if kind == "overflow" else 32
+            dev = m.add_device(base, 2, Plain())
+            m.map_plain(base + 2, 2)
+            if kind == "ram":
+                m.map_ram(36, 2)
+            elif kind == "rom":
+                m.map_rom(36, NOP)
+            elif kind == "alias":
+                m.alias(36, 34)
+            m.core.set_reg(0, base + 1)
+            m.core.set_reg(1, 0x12345678)
+            for pc in (0, 2):
+                m.core.pc = pc
+                self.assertEqual(m.step().reason, "fault")
+                self.assertEqual(dev.mem, {})
+                self.assertEqual(m.dma_read(base + 2, 2), bytes(2))
+
     def test_plain_edges_and_permissions(self):
         def build(native):
             m = Machine()
