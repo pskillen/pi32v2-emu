@@ -2,7 +2,7 @@
 from collections import deque
 
 from .ac695n import AC695N
-from .buses import JlGpio, JlSpi, Lcd, SpiNor
+from .buses import JlGpio, JlSpi, Lcd, SpiNor, _policy_id
 
 GPIO, SPI0, SPI1 = 0x1E5000, 0x1E1C00, 0x1E1D00
 CS_INT, CS_EXT, CS_LCD = 0x33, 3, 0x15
@@ -31,30 +31,51 @@ def _check(value, maximum):
 
 
 class Keypad:
-    def __init__(self, gpio):
+    def __init__(self, gpio, *, rows=ROW_PINS, cols=COL_PINS, keys=KEYS):
+        self.rows, self.cols = tuple(rows), tuple(cols)
+        pins = [p for p in self.rows if p is not None] + list(self.cols)
+        for pin in pins:
+            _check(pin, 16 * len(gpio.regs) - 1)
+        if len(set(pins)) != len(pins) or any(p in gpio.sources for p in self.cols):
+            raise ValueError("conflicting keypad pins")
+        self.keys = {}
+        for key, (r, c) in keys.items():
+            if type(key) is not str:
+                raise ValueError("expected key name")
+            self.keys[key] = _check(r, len(self.rows) - 1), _check(c, len(self.cols) - 1)
         self.gpio = gpio
         self.pressed = set()
         gpio.parts.append(self)
-        for c, pin in enumerate(COL_PINS):
+        for c, pin in enumerate(self.cols):
             gpio.sources[pin] = lambda c=c: self._col(c)
 
     def _col(self, c):
         for key in self.pressed:
-            r, kc = KEYS[key]
+            r, kc = self.keys[key]
             if kc != c:
                 continue
-            if r == 0 or self.gpio.level(ROW_PINS[r]) == 0:
+            if self.rows[r] is None or self.gpio.level(self.rows[r]) == 0:
                 return 0
         return None
 
     def set(self, key, pressed):
-        if not isinstance(key, str) or key not in KEYS or type(pressed) is not bool:
+        if not isinstance(key, str) or key not in self.keys or type(pressed) is not bool:
             raise ValueError("expected a matrix key and boolean level")
         with self.gpio.changes():
             (self.pressed.add if pressed else self.pressed.discard)(key)
 
+    def down(self, key):
+        self.set(key, True)
+
+    def up(self, key=None):
+        if key is None:
+            with self.gpio.changes():
+                self.pressed.clear()
+        else:
+            self.set(key, False)
+
     def config(self):
-        return ()
+        return self.rows, self.cols, sorted(self.keys.items())
 
     def save(self):
         return sorted(self.pressed)
@@ -64,7 +85,10 @@ class Keypad:
 
 
 class RfChip:
-    def __init__(self, gpio):
+    def __init__(self, gpio, *, idle=None, read_policy=None, policy_id=None):
+        self.read_policy = read_policy
+        self.policy_id = _policy_id(read_policy, policy_id)
+        self.idle = {} if idle is None else {_check(k, 127): _check(v, 65535) for k, v in idle.items()}
         self.gpio = gpio
         self.regs = {}
         self.rssi = self.status = 0
@@ -74,16 +98,23 @@ class RfChip:
         self.selected = False
         self.bits = []
         self.out = None
-        gpio.parts.append(self)                          # saved and restored with the GPIO block
-        gpio.watch(PIN_CS, self.cs)
-        gpio.watch(PIN_CLK, self.clk)
+        # Part indices are stable across instances. Tuple roles cannot
+        # collide with the strings supplied by callers of watch().
+        index = len(gpio.parts)
+        gpio.parts.append(self)
+        gpio._watch(PIN_CS, self.cs, (index, "cs"))
+        gpio._watch(PIN_CLK, self.clk, (index, "clk"))
 
     def value(self, reg):
         if reg == REG_RSSI:
-            return (self.regs.get(reg, 0) & ~0x1FF) | self.rssi
-        if reg == REG_STATUS:
-            return self.status
-        return self.regs.get(reg, 0)
+            value = (self.regs.get(reg, 0) & ~0x1FF) | self.rssi
+        elif reg == REG_STATUS:
+            value = self.status
+        else:
+            value = self.regs.get(reg, self.idle.get(reg, 0))
+        if self.read_policy is not None:
+            value = _check(self.read_policy(self, reg, value), 65535)
+        return value
 
     def cs(self, level):
         self.selected = not level
@@ -120,7 +151,7 @@ class RfChip:
                 self.tx_writes += 1
 
     def config(self):
-        return ()
+        return sorted(self.idle.items()), _policy_id(self.read_policy, self.policy_id)
 
     def save(self):
         return (self.regs.copy(), self.rssi, self.status, self.writes[:], self.reads,
@@ -150,9 +181,9 @@ class Mini(AC695N):
         self.p33.watch(PORT_R, lambda v: self.lcd.dc(v & 2))
         self.spi0 = self.add_device(SPI0, 32, JlSpi([self.int_flash]))
         self.spi1 = self.add_device(SPI1, 32, JlSpi([self.ext_flash, self.lcd]))
-        self.gpio.watch(CS_INT, self.int_flash.cs)
-        self.gpio.watch(CS_EXT, self.ext_flash.cs)
-        self.gpio.watch(CS_LCD, self.lcd.cs)
+        self.gpio.watch(CS_INT, self.int_flash.cs, role="int_flash.cs")
+        self.gpio.watch(CS_EXT, self.ext_flash.cs, role="ext_flash.cs")
+        self.gpio.watch(CS_LCD, self.lcd.cs, role="lcd.cs")
         if history:
             for pin in range(64):
                 self.gpio.watch(pin, lambda v, p=pin: self.events.append((self.now, p, v)))

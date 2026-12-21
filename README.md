@@ -315,7 +315,7 @@ GPIO starts at 0x1E5000 with a 64-byte port stride. Use word accesses at offsets
 inputs default high unless pulled down alone. Selects start high, other outputs low.
 SPI0 and SPI1 at 0x1E1C00 and 0x1E1D00 use control, baud, byte buffer, DMA address and
 byte count at offsets 0, 4, 8, 12 and 16. Control bits 12/14/15 mean receive, clear done
-and done. Transfers complete immediately without IRQ, DMA requires one flat span up to
+and done. Transfers complete immediately without IRQ. Mini DMA requires one flat span up to
 1 MiB. Unselected reads return 0xff. Simultaneous responses combine by bitwise AND.
 
 PD3 selects the erased 1 MiB SPI0 NOR, PA3 the erased 2 MiB SPI1 NOR. Both have synthetic IDs
@@ -331,6 +331,58 @@ The demo compares reference peripherals with explicit `native=("tick", "ipmask",
 Only P33 is actively exercised among those accelerators by the square program. GPIO,
 SPI and pin devices use the same Python callbacks in both modes. These inferred models
 support deterministic tests without claiming electrical or cycle accuracy.
+
+### Compose a custom bus
+
+The components in [buses.py](pi32v2_emu/buses.py) and [mini.py](pi32v2_emu/mini.py)
+also work on a plain Machine. Choose the following options when wiring the devices.
+Mini keeps the defaults described above.
+
+* By default GPIO checks all watched pins in registration order, including indirect
+  changes from other ports and key presses. With `JlGpio(port_edges=True)`, a register
+  write checks only its port in ascending pin order. Callbacks on each pin run in
+  registration order. Input reads always sample current levels. `watch(pin, fn, role="select")`
+  includes that pin and role in the ordered state compatibility check. Use a
+  unique role per handler on the pin. Built-in RF clock and select handlers and
+  Mini chip selects participate automatically. Leave the role out for passive
+  observers. In global mode the first registration establishes pin order, so add
+  passive observers after wiring to keep stateful pins in the same order.
+  If a callback raises, GPIO completes the remaining notifications for the
+  accepted write before propagating the first error.
+* `Keypad(gpio, rows=(4, None), cols=(18,), keys={"X": (0, 0), "Y": (1, 0)})`
+  connects X via pin 4 and Y directly to ground. Use `down(key)`, `up(key)` or
+  `up()` to release all keys. Rows and columns must use distinct pins.
+* `RfChip(gpio, idle={7: 3}, read_policy=sample, policy_id="script-v1")` supplies
+  defaults for unwritten ordinary registers. The optional `sample(chip, register, value)`
+  returns a 16-bit integer. A serial read latches it once after the address byte.
+  Use this to script signal strength and status while keeping the pin protocol.
+* `JlSpi(slaves, bulk=True)` permits one selected slave to accept TX DMA through
+  `xfer_many(data)`. Only offer this method when it reproduces byte transfers
+  with stable selection and no per-byte observers. Multiple selected slaves,
+  byte I/O and RX always clock individually. `Lcd` supports block writes, including
+  fragments that split a pixel. `Lcd(first_col=0)` starts the initial window at
+  controller column zero, keeping the visible offset.
+* `JlSpi(slaves, rx_transform=convert, transform_id="format-v1")` passes a nonempty
+  RX DMA block to `convert` after clocking. Return exact `bytes` of equal length.
+  Invalid destinations fail before clocks, including across translated DMA pages.
+  If conversion fails, memory stays untouched and DONE stays as it was. Count,
+  slave activity and clocks remain observable. Zero length sets DONE without a call.
+* `SpiNor(data, jedec, streaming=True)` clears bits as each program byte arrives.
+  Erases, write reports and WEL clearing still occur on deselection. A fresh
+  controller over the same bytearray retains those bits and drops the open command.
+  In this mode 01/31/35/50/B9 hex are recognized no-ops. Supply
+  `on_write=report, guard_id="ranges-v1"` for a required local callback. It gets
+  `(opcode, start, exclusive_end)` after recording the range and before clearing
+  WEL. It cannot veto the write. The command closes and the chip deselects
+  even if the callback raises. Wrapping programs report the whole page.
+  Assigning `nor.on_write` separately remains available for optional logging.
+
+Policy IDs are nonempty strings identifying behavior and fixed configuration.
+Change them when the contract changes. State transfer checks IDs and options,
+leaves functions attached locally and never calls them during restore. Save any
+mutable external policy state separately or register its owner as a Device.
+Callbacks should avoid reentry, changes to the memory map and external side effects.
+See [the bus tests](tests/test_buses.py) for partial transaction replay.
 
 ## Reproduce the source preview
 
