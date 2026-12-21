@@ -1,7 +1,7 @@
 """Synchronous GPIO, SPI and in-memory slaves."""
 from contextlib import contextmanager
 
-from .machine import Device
+from .machine import Device, _component
 
 
 class JlGpio(Device):
@@ -19,7 +19,8 @@ class JlGpio(Device):
         self.sources = {}                # input pin -> fn() giving its level now, or None (keypad matrix)
 
     def config(self):
-        return len(self.regs), tuple(map(type, self.parts))
+        parts = tuple(_component(p) if hasattr(p, "config") else type(p) for p in self.parts)
+        return len(self.regs), getattr(self.events, "maxlen", None), parts
 
     def watch(self, pin, fn):
         if not callable(fn):
@@ -76,7 +77,7 @@ class JlGpio(Device):
         self.events.extend(events)
         self.regs = [list(r) for r in regs]
         self.inputs = dict(inputs)
-        for p, st in zip(self.parts, parts):
+        for p, st in zip(self.parts, parts, strict=True):
             p.load(st)
 
 
@@ -92,7 +93,7 @@ class JlSpi(Device):
         self.bytes = 0                       # bytes clocked, for tests and logs
 
     def config(self):
-        return tuple((type(s), s.config()) for s in self.slaves)
+        return tuple(map(_component, self.slaves))
 
     def _xfer(self, out):
         self.bytes += 1
@@ -141,7 +142,7 @@ class JlSpi(Device):
 
     def load(self, state):
         (self.con, self.baud, self.buf, self.adr, self.cnt, self.bytes), slaves = state
-        for s, st in zip(self.slaves, slaves):
+        for s, st in zip(self.slaves, slaves, strict=True):
             s.load(st)
 
 

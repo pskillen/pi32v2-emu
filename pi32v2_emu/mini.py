@@ -53,6 +53,9 @@ class Keypad:
         with self.gpio.changes():
             (self.pressed.add if pressed else self.pressed.discard)(key)
 
+    def config(self):
+        return ()
+
     def save(self):
         return sorted(self.pressed)
 
@@ -115,6 +118,9 @@ class RfChip:
                 del self.writes[:MAX_WRITES // 2]
             if reg == REG_STATE and val in TX_STATES:
                 self.tx_writes += 1
+
+    def config(self):
+        return ()
 
     def save(self):
         return (self.regs.copy(), self.rssi, self.status, self.writes[:], self.reads,
