@@ -70,6 +70,7 @@ struct emu {
     uint64_t tt_t0;
     /* everything above is the CPU state emu_save copies; below is set-up and run bookkeeping */
     region_t reg[MAXREG];
+    region_t *fetch_region;
     uint32_t ipmask_addr, p33_base;   /* native devices' addresses and switches (emu_native_*) */
     int ipmask_on, p33_on;
     uint32_t tt_base;           /* the tick timer's CON, when tt_on */
@@ -506,7 +507,20 @@ static inline void setsr(emu_t *c, uint32_t i, uint32_t v) { c->sr[i & 15] = i <
 
 static int emu_slot(emu_t *c, uint32_t addr);
 static void emu_opaque(emu_t *c, int form, uint32_t pc);
-static cent_t *decode_at(emu_t *c, uint32_t pc);
+static cent_t *decode_slow(emu_t *c, uint32_t pc);
+
+static inline cent_t *decode_at(emu_t *c, uint32_t pc) {
+    /* Mappings are disjoint, even-sized and append-only in a fixed array.
+     * An aligned hit therefore has at least one whole instruction word.
+     * Always check the shared cache entry in case of a write or restore. */
+    region_t *r = c->fetch_region;
+    if (r && !(pc & 1) && pc - r->base < r->size) {
+        cent_t *e = &r->cache[(pc - r->base) >> 1];
+        if (e->ok)
+            return e;
+    }
+    return decode_slow(c, pc);
+}
 
 #include "pi32v2_gen.c"
 
@@ -616,12 +630,13 @@ static int match(const uint16_t *w, int avail) {
     return -1;
 }
 
-static cent_t *decode_at(emu_t *c, uint32_t pc) {
+static cent_t *decode_slow(emu_t *c, uint32_t pc) {
     region_t *r = find(c, pc, 2);
     if (!r)
         fault(c, "instruction fetch at %08x: unmapped", pc);
     if (pc & 1)
         fault(c, "instruction fetch at %08x: odd address", pc);
+    c->fetch_region = r;
     cent_t *e = &r->cache[(pc - r->base) >> 1];
     if (e->ok)
         return e;

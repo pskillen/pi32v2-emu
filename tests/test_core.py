@@ -473,6 +473,46 @@ class CoreExtras(unittest.TestCase):
 
 
 class Boundaries(unittest.TestCase):
+    def test_fetch_moves_between_regions_and_respects_edges(self):
+        c = emu.Core()
+        c.map(0, 4)
+        c.poke(0, enc("li.u8", r=1, n=1) * 2)
+        self.assertEqual(c.run(2), 2)
+        self.assertEqual((c.step(), c.status, c.pc), (0, emu.FAULT, 4))
+        c.map(4, 4)
+        c.poke(4, enc("li.u8", r=1, n=2) * 2)
+        for pc, value in ((4, 2), (0, 1), (6, 2), (2, 1)):
+            c.pc = pc
+            self.assertEqual((c.step(), c.r[1]), (1, value))
+        c.pc = 1
+        self.assertEqual((c.step(), c.status), (0, emu.FAULT))
+        self.assertIn("odd address", c.error)
+        # Contiguous mappings are still distinct instruction fetch domains.
+        long_op = enc("li.u32", r=1, n=0xABC000)
+        c.poke(2, long_op[:2])
+        c.poke(4, long_op[2:])
+        self.assertEqual(c.decode(2), (None, 0))
+        c.map(0xfffffffe, 2)
+        c.poke(0xfffffffe, enc("li.u8", r=1, n=3))
+        c.pc = 0xfffffffe
+        done, rows = c.run(2, trace=True)
+        self.assertEqual((done, [r[0] for r in rows], c.r[1]), (2, [0xfffffffe, 0], 1))
+
+    def test_fetch_observes_alias_writes_and_restored_operands(self):
+        c = emu.Core()
+        c.map(0, 8)
+        c.alias(BASE, 0)
+        c.poke(0, enc("li.u32", r=1, n=0x12345678))
+        c.pc = BASE
+        before = c.snapshot()
+        self.assertEqual((c.step(), c.r[1]), (1, 0x12345678))
+        c.poke(4, enc("li.u32", r=1, n=0x98765678)[4:])
+        c.pc = BASE
+        self.assertEqual((c.step(), c.r[1]), (1, 0x98765678))
+        c.restore(before)
+        self.assertEqual((c.step(), c.r[1]), (1, 0x12345678))
+
+
     def test_maps_and_bounds(self):
         c = emu.Core()
         c.map(4, 8)
