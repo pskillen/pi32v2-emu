@@ -337,6 +337,32 @@ class Reception(unittest.TestCase):
         r = m.run_batches(120)
         self.assertEqual((r.reason, r.steps, r.now), ("break", 43, 43))
 
+    def test_rdc_latches_each_dma_count_including_empty(self):
+        m, u = rig()
+        m.core.pc = 2
+        m.core.set_reg("ipmask", 7)
+        u.receive(b"ab", 100)
+        m.run_batches(85)
+        self.assertEqual((u.wp, m.dma_read(0x600, 2)), (2, b"ab"))
+        token = m.snapshot()
+        for _ in range(2):
+            m.restore(token)
+            u.write(0, 4, 0xA9)  # RDC
+            self.assertEqual((u.wp, u.read(0, 4)), (0, 0x829))
+            u.write(0, 4, 0x429)  # clear timeout only
+            self.assertEqual((u.read(0x28, 4), u.read(0, 4)), (2, 0x29))
+            u.write(0x1C, 4, 0x600)
+            u.write(0, 4, 0xA9)
+            self.assertEqual((u.read(0x28, 4), u.wp), (0, 0))
+            for burst in (b"cd", b"e"):
+                u.receive(burst, 100)
+                ticks = 40 * len(burst) + 5
+                self.assertEqual(m.run_batches(ticks).steps, ticks)
+                u.write(0, 4, 0x4A9)  # latch and clear timeout together
+                self.assertEqual((u.read(0x28, 4), u.wp), (len(burst), 0))
+                self.assertEqual(m.dma_read(0x600, len(burst)), burst)
+            self.assertEqual(u.lost, 0)
+
     def test_queue_order_rate_and_rearm(self):
         m, u = rig()
         m.core.pc = 2
