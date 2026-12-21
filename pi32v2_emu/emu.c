@@ -36,7 +36,8 @@ typedef struct {
     uint32_t base, size;
     uint8_t *buf;
     cent_t *cache;
-    int writable, owner;
+    int writable;
+    uint8_t owner, data_only;
 } region_t;
 
 struct emu {
@@ -632,7 +633,7 @@ static int match(const uint16_t *w, int avail) {
 
 static cent_t *decode_slow(emu_t *c, uint32_t pc) {
     region_t *r = find(c, pc, 2);
-    if (!r)
+    if (!r || r->data_only)
         fault(c, "instruction fetch at %08x: unmapped", pc);
     if (pc & 1)
         fault(c, "instruction fetch at %08x: odd address", pc);
@@ -811,8 +812,10 @@ static int loop_register(emu_t *c, uint32_t head) {
     if ((head & 1) || head > UINT32_MAX - 6)
         return -1;
     uint16_t w[3];
-    if (emu_peek(c, head, (uint8_t *)w, sizeof w))
+    region_t *region = find(c, head, sizeof w);
+    if (!region || region->data_only)
         return -1;
+    memcpy(w, region->buf + (head - region->base), sizeof w);
     int r = w[1] & 7;
     return w[0] == 0 && w[1] == (0x3ff8 | r) && w[2] == (0x5df0 | r) ? r : -1;
 }
@@ -1004,6 +1007,13 @@ int emu_map(emu_t *c, uint32_t base, uint32_t size, int writable) {
     r->writable = writable;
     r->owner = 1;
     c->nreg++;
+    return 0;
+}
+
+int emu_map_data(emu_t *c, uint32_t base, uint32_t size) {
+    if (emu_map(c, base, size, 1))
+        return -1;
+    c->reg[c->nreg - 1].data_only = 1;
     return 0;
 }
 

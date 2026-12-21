@@ -52,6 +52,7 @@ emu_t *emu_new(void);
 void emu_free(emu_t *c);
 void emu_reset(emu_t *c);                         /* registers and framework state to zero; memory kept */
 
+int emu_map_data(emu_t *c, uint32_t base, uint32_t size);  /* writable, no instruction fetch, aliases inherit */
 int emu_map(emu_t *c, uint32_t base, uint32_t size, int writable);   /* new zeroed flat region; 0 or -1 */
 int emu_alias(emu_t *c, uint32_t base, uint32_t target_base);       /* second view of an existing region */
 int emu_poke(emu_t *c, uint32_t addr, const uint8_t *data, uint32_t n);   /* host write, any flat region */

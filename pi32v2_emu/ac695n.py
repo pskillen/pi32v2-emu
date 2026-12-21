@@ -1,10 +1,90 @@
 """Inferred AC695N register models. Times are model clocks."""
+from binascii import crc_hqx
+from collections import deque
+
 from .machine import Device, Machine, Plain
 
 CORE, TIMER0, TIMER1 = 0x10F000, 0x1E0400, 0x1E0500
 P33, ADC, UART0 = 0x1E3E00, 0x1E3100, 0x1E2000
 MMU_REGS, VIRT, VIRT_SIZE = 0x100300, 0x200000, 0x48000
 RAM_SIZE, IRAM, VECTORS = 0x30000, 0x2000000, 0x2BF00
+
+
+class Bits(Plain):
+    """Read-back storage with byte masks applied only on reads."""
+
+    def __init__(self, forced, *, cleared=None):
+        super().__init__()
+        self.forced = dict(forced)
+        self.cleared = {} if cleared is None else dict(cleared)
+        for offset, mask in (*self.forced.items(), *self.cleared.items()):
+            if type(offset) is not int or not 0 <= offset < 2**32 or type(mask) is not int or not 0 <= mask < 256:
+                raise ValueError("expected a byte mask at an unsigned offset")
+
+    def config(self):
+        return sorted(self.forced.items()), sorted(self.cleared.items())
+
+    def read(self, off, size):
+        value = super().read(off, size)
+        for i in range(size):
+            value |= self.forced.get(off + i, 0) << (8 * i)
+            value &= ~(self.cleared.get(off + i, 0) << (8 * i))
+        return value
+
+
+class JlDebug(Plain):
+    """Toggle the low status byte at offset four. No window enforcement."""
+
+    def __init__(self, toggle):
+        super().__init__()
+        if type(toggle) is not int or not 0 <= toggle < 256:
+            raise ValueError("expected a toggle byte")
+        self.toggle = toggle
+        self.unlocked = 0
+
+    def config(self):
+        return self.toggle
+
+    def read(self, off, size):
+        value = super().read(off, size)
+        if off <= 4 < off + size:
+            shift = (4 - off) * 8
+            value = (value & ~(255 << shift)) | (self.unlocked << shift)
+        return value
+
+    def write(self, off, size, value):
+        super().write(off, size, value)
+        if off == 4 and value & 255 == self.toggle:
+            self.unlocked ^= 1
+
+    def save(self):
+        return super().save(), self.unlocked
+
+    def load(self, state):
+        mem, self.unlocked = state
+        super().load(mem)
+
+
+class JlCrc(Device):
+    """CRC-16/XMODEM. Each FIFO write feeds its low byte."""
+
+    def __init__(self):
+        self.reg = 0
+
+    def read(self, off, size):
+        return self.reg if off & ~3 == 4 else 0
+
+    def write(self, off, size, value):
+        if off & ~3 == 4:
+            self.reg = value & 0xffff
+        elif off & ~3 == 0:
+            self.reg = crc_hqx(bytes([value & 255]), self.reg)
+
+    def save(self):
+        return self.reg
+
+    def load(self, state):
+        self.reg = state
 
 
 class JlTimer(Device):
@@ -438,45 +518,175 @@ class JlUart(Device):
         self.tx = bytearray(tx)
 
 
+class JlUartRx(JlUart):
+    """Timed synthetic receive groups with a caller-owned transmit observer."""
+
+    MAX_BYTES = 1 << 20
+    MAX_GROUPS = 4096
+
+    def __init__(self, irq=None, clock=48_000_000):
+        super().__init__(irq)
+        if type(clock) is not int or not 0 < clock < 2**32:
+            raise ValueError("expected positive 32-bit clock")
+        self.clock = clock
+        self.incoming = deque()
+        self.wp = self.lost = self._queued = 0
+        self.on_send = None
+
+    def config(self):
+        return super().config(), self.clock, self.MAX_BYTES, self.MAX_GROUPS
+
+    def baud(self):
+        div = (self.regs.get(8, 0) + 1) * 4 + ((self.regs.get(4, 0) >> 4) & 3)
+        return self.clock / div
+
+    def char_time(self, baud):
+        if type(baud) is not int or not 0 < baud <= 10 * self.clock:
+            raise ValueError("expected positive integer baud with at least one clock per character")
+        return 10 * self.clock // baud
+
+    def receive(self, data, baud, delay=0):
+        if (type(delay) is not int or delay < 0 or type(data) not in (bytes, bytearray) or not data
+                or len(self.incoming) >= self.MAX_GROUPS or self._queued + len(data) > self.MAX_BYTES):
+            raise ValueError("invalid or excessive receive group")
+        due = self.h.now + delay + len(data) * self.char_time(baud) + self.regs.get(0x10, 0)
+        if due >= 2**64:
+            raise ValueError("receive deadline overflows model time")
+        # One sender. Shorter groups cannot overtake an earlier submission.
+        self.incoming.append((due, bytes(data), baud))
+        self._queued += len(data)
+        self.h.event_changed()
+
+    def next_event(self):
+        return self.incoming[0][0] if self.incoming else None
+
+    def tick(self):
+        while self.incoming and self.incoming[0][0] <= self.h.now:
+            _, data, baud = self.incoming[0]
+            count = 0
+            if self.regs.get(0, 0) & 1 and abs(baud - self.baud()) <= 0.03 * baud:
+                size = self.regs.get(0x24, 0)
+                count = min(len(data), max(0, size - self.wp))
+                if count:
+                    # On a DMA error leave this group queued for a corrected mapping.
+                    self.h.dma_write(self.regs.get(0x1c, 0) + self.wp, data[:count])
+                    self.wp += count
+                self.regs[0x28] = self.wp
+                self.regs[0] |= self.RXP if self.wp >= size else self.OTP
+            self.lost += len(data) - count
+            self._queued -= len(data)
+            self.incoming.popleft()
+            self._line()
+
+    def write(self, off, size, value):
+        reg = off & ~3
+        if reg == 0x1c or (reg == 0 and value & 0x80):
+            self.wp = 0
+        super().write(off, size, value)
+        if reg == 0:
+            self.regs[0] &= ~0x80
+
+    def _send(self, data):
+        super()._send(data)
+        if self.on_send is not None:
+            self.on_send(bytes(data), self.baud())
+
+    def save(self):
+        return super().save(), list(self.incoming), self.wp, self.lost
+
+    def load(self, state):
+        tx, incoming, self.wp, self.lost = state
+        super().load(tx)
+        self.incoming = deque(incoming)
+        self._queued = sum(len(data) for _, data, _ in incoming)
+
+
 class JlMmuRegs(Plain):
     """The second word selects a table in physical RAM."""
 
     def __init__(self, native):
         super().__init__()
         self.native = native
+        self.flat = False
+        self.window = None
 
     def config(self):
-        return self.native
+        return self.native, self.flat
+
+    def map_word(self):
+        """Optionally serve the first register in native data-only storage."""
+        if not self.native or self.h is None or self.h._find(self.base, 8)[2] is not self:
+            raise ValueError("expected attached native MMU register bank")
+        data = self.read(0, 4).to_bytes(4, "little")
+        self.h.core._map_data(self.base, 4)
+        self.h.core.poke(self.base, data)
+        self.flat = True
+
+    def _sync(self):
+        if self.flat:
+            self.mem.update(enumerate(self.h.core.peek(self.base, 4)))
+
+    def read(self, off, size):
+        if off < 4:
+            self._sync()
+        return super().read(off, size)
+
+    def save(self):
+        self._sync()
+        return super().save()
 
     def write(self, off, size, value):
         old = self.save()
         super().write(off, size, value)
         tlb = self.read(4, 4)
-        if tlb and tlb + 2 * (VIRT_SIZE // 128) > RAM_SIZE:
+        window = self.window
+        length = 0 if window is None else self.h._regions[window][0] - window
+        if tlb and (not length or length % 128 or tlb + 2 * (length // 128) > RAM_SIZE):
             self.load(old)
             return False
-        if self.native:
+        if self.flat and off < 4:
+            self.h.core.poke(self.base, super().read(0, 4).to_bytes(4, "little"))
+        if self.native and window is not None:
             # Guest-controlled TLB is CPU state, independent of host configuration.
-            self.h.core._guest_tlb(VIRT, VIRT_SIZE, tlb)
+            self.h.core._guest_tlb(window, length, tlb)
 
 
 class JlMmu(Device):
-    def __init__(self, regs):
+    def __init__(self, regs, *, dma=False):
+        if type(dma) is not bool:
+            raise ValueError("expected boolean DMA option")
         self.regs = regs
+        self.dma = dma
+
+    def attach(self, harness, base):
+        if self.regs.h is not harness or self.regs.window is not None or base % 128:
+            raise ValueError("expected local register bank and one aligned MMU window")
+        super().attach(harness, base)
+        self.regs.window = base
 
     def config(self):
-        return self.regs.base
+        return self.regs.base, self.dma
 
-    def _addresses(self, off, size):
+    def _translate(self, off):
+        if self.base + off >= self.h._regions[self.base][0]:
+            raise ValueError("access crosses MMU window")
         tlb = self.regs.read(4, 4)
         if not tlb:
             raise ValueError("MMU disabled")
+        page, index = divmod(off, 128)
+        entry = int.from_bytes(self.h.core.peek(tlb + 2 * page, 2), "little")
+        if not entry & 0x2000:
+            raise ValueError("invalid MMU page")
+        return (entry & 0x1fff) * 128 + index
+
+    def dma_span(self, off, size, write):
+        if not self.dma:
+            return super().dma_span(off, size, write)
+        return self._translate(off), min(size, 128 - off % 128)
+
+    def _addresses(self, off, size):
         for i in range(off, off + size):
-            page, index = divmod(i, 128)
-            entry = int.from_bytes(self.h.dma_read(tlb + 2 * page, 2), "little")
-            if not entry & 0x2000:
-                raise ValueError("invalid MMU page")
-            addr = (entry & 0x1fff) * 128 + index
+            addr = self._translate(i)
             self.h._flat_dma(addr, 1, False)
             yield addr
 
@@ -494,7 +704,7 @@ class JlMmu(Device):
 class AC695N(Machine):
     hz = 48_000_000
 
-    def __init__(self, image, *, base, entry=None, native=(), efuse=None, adc_values=None):
+    def __init__(self, image, *, base, entry=None, native=(), efuse=None, adc_values=None, mmu_dma=False):
         super().__init__()
         self.native = frozenset(native)
         if self.native - {"tick", "ipmask", "p33", "mmu"}:
@@ -517,7 +727,7 @@ class AC695N(Machine):
         self.p33 = self.add_device(P33, 256, JlP33(efuse))
         self.uarts = [self.add_device(UART0 + i * 256, 0x2c, JlUart(18 + i)) for i in range(3)]
         self.mmu_regs = self.add_device(MMU_REGS, 256, JlMmuRegs("mmu" in self.native))
-        self.add_device(VIRT, VIRT_SIZE, JlMmu(self.mmu_regs))
+        self.add_device(VIRT, VIRT_SIZE, JlMmu(self.mmu_regs, dma=mmu_dma))
         if "tick" in self.native:
             self.core_regs.go_native()
         if "ipmask" in self.native:

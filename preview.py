@@ -45,6 +45,7 @@ tests/test_generation.py
 tests/test_machine.py
 tests/test_mini.py
 tests/test_routine.py
+tests/test_soc.py
 preview.py
 """.split()
 PYTHON = [sys.executable, "-I"]

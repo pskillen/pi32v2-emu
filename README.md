@@ -97,7 +97,7 @@ assert cpu.run(300) == 300 and cpu.pc == 6
 assert cpu.accelerated_steps > 0
 ```
 
-The addition decrements the counter modulo 2³². The branch returns six bytes from its end when the result is nonzero. An initial zero therefore takes 2³² trips to exit. Supply a bounded budget as usual. Registration accepts up to eight distinct even heads, including zero. All six bytes must fit one flat region and the fall-through address must fit 32 bits. Invalid code, addresses and capacity overflow raise ValueError. Re-registering a valid head is harmless. Inspect `counted_loops`, use `del_counted_loop(head)` (False if absent) or `clear_counted_loops()`. The set survives reset and must match for Python snapshot restore.
+The addition decrements the counter modulo 2³². The branch returns six bytes from its end when the result is nonzero. An initial zero therefore takes 2³² trips to exit. Supply a bounded budget as usual. Registration accepts up to eight distinct even heads, including zero. All six bytes must fit one executable flat region and the fall-through address must fit 32 bits. Invalid code, addresses and capacity overflow raise ValueError. Re-registering a valid head is harmless. Inspect `counted_loops`, use `del_counted_loop(head)` (False if absent) or `clear_counted_loops()`. The set survives reset and must match for Python snapshot restore.
 
 At each registered head, `Core.run` checks live bytes again, so modified code runs normally unless it still matches a supported loop. It only batches whole trips within the remaining budget and absolute limit. The last trip in each batch runs normally to set flags and PC. Tracing, breakpoints inside the loop, code redirection within it, repeat and conditional contexts, enabled pending IRQs and active handlers prevent batching. `Machine.run` keeps its single-instruction scheduling. The opt-in `run_batches` method can use counted loops. For an external scheduler, bound each call by the next event.
 
@@ -218,7 +218,44 @@ The version 1 export is an opaque tuple of detached data. A trusted caller can s
 - Model clock 48 MHz. TIMER0 polls, TIMER1 signals IRQ 5 at PRD. Clock source 2 halves the rate and the divider codes are 1, 4, 16, 64, 2, 8, 32 and 128. CON bit 14 clears pending. Core tick at +0xec signals IRQ 3 after PRD + 1 counts.
 - MMU_REGS + 4 selects a RAM table of 16-bit entries for 128-byte virtual pages. Bit 13 means valid and the low 13 bits select a flat page. Zero disables the table. Invalid accesses fault.
 - ADC completes immediately on IRQ 23 with synthetic channel values, default 512. UARTs 0–2 transmit immediately on IRQs 18–20 and keep the last 4096 bytes. P33 models three-byte serial frames, register watches, a reset counter and optional synthetic eFuse read bytes. No external I/O.
-- See [register addresses](pi32v2_emu/ac695n.py). Use aligned word transfers for control registers. Optional `native` names are `tick`, `ipmask`, `mmu` and `p33`. Native MMU reserves the low MiB for flat targets. Native P33 excludes eFuse and requires guest transfers for link access. Register watchers before taking snapshots. Native hooks also run during instruction tracing. Use the default Python models for observing MMIO. Plain storage stays in Python because a flat Core mapping would also allow instruction fetches.
+- See [register addresses](pi32v2_emu/ac695n.py). Use aligned word transfers for control registers. Optional `native` names are `tick`, `ipmask`, `mmu` and `p33`. Native MMU reserves the low MiB for flat targets. Native P33 excludes eFuse and requires guest transfers for link access. Register watchers before taking snapshots. Native hooks also run during instruction tracing. Use the default Python models for observing MMIO. Plain storage uses Python unless you explicitly map native register storage.
+
+### Composing register banks and timed input
+
+Import these optional models from `pi32v2_emu.ac695n` and attach them to a `Machine` at the required addresses with `add_device(base, size, device)`. The default AC695N mappings and transmit-only UARTs are unchanged.
+
+- `Bits(forced, cleared=...)` takes dictionaries of byte offsets to byte masks. Reads apply forced bits first, then clear bits. Writes retain the original bytes.
+- `JlDebug(toggle)` stores bytes with a status byte at offset 4. Writes starting there with the selected low byte toggle status between zero and one. This model does not enforce protection windows.
+- `JlCrc()` uses CRC-16/XMODEM. Set or read the 16-bit accumulator at +4. Each write at +0 feeds its low byte.
+- `JlUartRx(irq=None, clock=48_000_000)` extends the transmit bank. Map at least 44 bytes. Set `on_send` to a bounded local function taking transmitted bytes and the calculated baud rate. It may enqueue a response during execution. Do not reenter the scheduler. Exceptions fault guest transfers after the transmitted bytes have been recorded. A stop requested inside MMIO follows the Core callback fault and pending-stop rules.
+
+For example, inject two bytes at 9600 baud with a 500-count receive timeout:
+
+```python
+from pi32v2_emu import Machine
+from pi32v2_emu.ac695n import JlUartRx
+from pi32v2_emu.encoding import enc
+
+m = Machine()
+m.map_rom(0, enc("idle"))
+m.map_ram(0x100, 16)
+u = m.add_device(0x1000, 48, JlUartRx())
+for offset, value in [(8, 1249), (0x10, 500), (0x1c, 0x100), (0x24, 16), (0, 1)]:
+    u.write(offset, 4, value)
+u.receive(b"hi", 9600)
+m.run(2, until=100500)
+assert m.dma_read(0x100, 2) == b"hi"
+```
+
+`receive(data, baud, delay=0)` accepts nonempty bytes or bytearray, positive integer baud and nonnegative integer delay in model clocks. Each group becomes due after delay plus ten bit times per character (rounded down per character, at least one clock) plus the timeout at +0x10. Transfers complete as groups in submission order. Queue limits are 4096 groups and 1 MiB total. New deadlines notify the batch scheduler. A failed DMA raises at the event boundary and leaves the group queued for retry.
+
+The modeled baud divisor is four times (+8 register value plus one), plus bits 5–4 of +4. When control bit 0 is clear or baud differs by more than 3% of the injected rate, bytes are lost. The DMA buffer starts at +0x1c and uses the length at +0x24. The end register is stored only. Excess bytes increment `lost`. A start-address write or control bit 7 resets the pointer, preserving the last count at +0x28. Full and timeout flags are control bits 14 and 11, enabled for IRQ by bits 3 and 5 and cleared by bits 12 and 10. Pending input, pointer, counters and TX history travel with state. Recreate the observer and any peer state locally.
+
+### Native register storage and translated DMA
+
+After `set_fallback(Plain())`, use `map_plain(base, size)` for an unused, disjoint, even-aligned and even-sized read-back range. The native `emu_map_data` mapping and its aliases support data access and snapshots but reject instruction fetch, decode and counted-loop registration. Guest data transfers between the original native range and fallback bytes retain first-address MMIO semantics. Crossings into RAM, ROM or aliases fault. DMA requires a single flat range here. Use Machine DMA to inspect the mapped bytes directly.
+
+Pass `mmu_dma=True` to AC695N to enable DMA through its virtual pages. For a custom machine, attach a `JlMmuRegs(native)` bank of at least eight bytes, then one `JlMmu(regs, dma=True)` window aligned and sized in 128-byte pages. Provide a flat table in the low 192 KiB. With native translation keep the low MiB reserved for flat targets. Optionally call `regs.map_word()` on an attached native bank to keep its first four bytes in non-executable storage. Translated DMA checks each page span against flat physical memory before copying and refuses writes to read-only destinations. Ordinary MMIO registers remain outside DMA.
 
 ## Run the Mini example
 
