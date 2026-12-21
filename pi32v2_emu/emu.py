@@ -94,6 +94,8 @@ class Core:
             self.L = lib()
             self.c = self.L.emu_new()
         self._breakpoints = set()
+        self._limit = 0
+        self._deadline = 0
         if not self.c:
             raise MemoryError()
         self._layout = []
@@ -409,7 +411,12 @@ class Core:
     def set_limit(self, steps):
         """A run ends (status OK) once the step count reaches steps; 0 clears it."""
         _unsigned(steps, 64)
-        self.L.emu_set_limit(self.c, steps)
+        self._limit = steps
+        self._apply_limit()
+
+    def _apply_limit(self):
+        a, b = self._limit, self._deadline
+        self.L.emu_set_limit(self.c, min(a, b) if a and b else a or b)
 
     def request_stop(self):
         self.L.emu_request_stop(self.c)
