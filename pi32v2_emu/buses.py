@@ -4,28 +4,42 @@ from contextlib import contextmanager
 from .machine import Device, _component
 
 
+def _policy_id(fn, identity):
+    if fn is None and identity is None:
+        return None
+    if not callable(fn) or type(identity) is not str or not identity:
+        raise ValueError("expected a callable and a non-empty policy ID")
+    return identity
+
+
 class JlGpio(Device):
     """16 pins per port. A set direction bit means input."""
 
     name = "gpio"
     OUT, IN, DIR, PU, PD = 0x0, 0x4, 0x8, 0x10, 0x14
 
-    def __init__(self, ports=4):
+    def __init__(self, ports=4, *, port_edges=False):
+        if type(port_edges) is not bool:
+            raise ValueError("expected boolean port_edges")
+        self.port_edges = port_edges
         self.regs = [[0] * 16 for _ in range(ports)]
         self.inputs = {}
         self.events = []
         self.watchers = {}
+        self.roles = []
         self.parts = []                  # pin-driven models (keypad, RF chip) whose state snapshots carry
         self.sources = {}                # input pin -> fn() giving its level now, or None (keypad matrix)
 
     def config(self):
         parts = tuple(_component(p) if hasattr(p, "config") else type(p) for p in self.parts)
-        return len(self.regs), getattr(self.events, "maxlen", None), parts
+        return len(self.regs), getattr(self.events, "maxlen", None), parts, self.port_edges, tuple(self.roles)
 
-    def watch(self, pin, fn):
+    def watch(self, pin, fn, *, role=None):
         if not callable(fn):
             raise ValueError("expected callable")
         self.level(pin)
+        if role is not None:
+            self.roles.append((pin, _policy_id(fn, role)))
         self.watchers.setdefault(pin, []).append(fn)
 
     def level(self, pin):
@@ -53,14 +67,19 @@ class JlGpio(Device):
 
     def write(self, off, size, value):
         port, reg = off // 0x40, (off % 0x40) & ~3
-        with self.changes():
+        with self.changes(port):
             self.regs[port][reg >> 2] = value & 0xFFFF
 
     @contextmanager
-    def changes(self):
+    def changes(self, port=None):
         # A row write may change an input on a different port. Sample RF
         # data after the clock and select callbacks have driven the line.
-        before = [(p, self.level(p)) for p in self.watchers]
+        pins = self.watchers
+        if self.port_edges:
+            # External input changes are sampled on read. Only a register
+            # write notifies observers, in pin order on the written port.
+            pins = () if port is None else (p for p in range(port * 16, port * 16 + 16) if p in self.watchers)
+        before = [(p, self.level(p)) for p in pins]
         yield
         for p, was in before:
             new = self.level(p)
@@ -87,13 +106,18 @@ class JlSpi(Device):
     name = "spi"
     DONE, CLR, RX = 1 << 15, 1 << 14, 1 << 12
 
-    def __init__(self, slaves=()):
+    def __init__(self, slaves=(), *, bulk=False, rx_transform=None, transform_id=None):
+        if type(bulk) is not bool:
+            raise ValueError("expected boolean bulk")
+        self.bulk = bulk
+        self.rx_transform = rx_transform
+        self.transform_id = _policy_id(rx_transform, transform_id)
         self.slaves = list(slaves)
         self.con = self.baud = self.buf = self.adr = self.cnt = 0
         self.bytes = 0                       # bytes clocked, for tests and logs
 
     def config(self):
-        return tuple(map(_component, self.slaves))
+        return tuple(map(_component, self.slaves)), self.bulk, _policy_id(self.rx_transform, self.transform_id)
 
     def _xfer(self, out):
         self.bytes += 1
@@ -130,9 +154,20 @@ class JlSpi(Device):
                 return
             if self.con & self.RX:
                 data = bytes(self._xfer(0xFF) for _ in range(value))
+                if self.rx_transform is not None:
+                    data = self.rx_transform(data)
+                    if type(data) is not bytes or len(data) != value:
+                        raise ValueError("RX transform must return the same number of bytes")
                 self.h.dma_write(self.adr, data)
             else:
                 data = self.h.dma_read(self.adr, value)
+                if self.bulk:
+                    selected = [s for s in self.slaves if s.selected]
+                    if len(selected) == 1 and callable(send := getattr(selected[0], "xfer_many", None)):
+                        self.bytes += value
+                        send(data)
+                        self.con |= self.DONE
+                        return
                 for byte in data:
                     self._xfer(byte)
             self.con |= self.DONE
@@ -147,9 +182,13 @@ class JlSpi(Device):
 
 
 class SpiNor:
-    """Byte-addressed NOR. Program and erase transactions commit on deselect."""
+    """Byte-addressed NOR. Report program and erase transactions on deselect."""
 
-    def __init__(self, data, jedec):
+    def __init__(self, data, jedec, *, streaming=False, on_write=None, guard_id=None):
+        if type(streaming) is not bool:
+            raise ValueError("expected boolean streaming")
+        self.streaming = streaming
+        self.guard_id = _policy_id(on_write, guard_id)
         if not isinstance(data, bytearray) or not len(data) or len(data) % 65536:
             raise ValueError("expected whole 64 KiB NOR blocks")
         self.data = data
@@ -160,7 +199,7 @@ class SpiNor:
         self.unknown = {}
         self.log = []                      # (op, addr, length) per command, when cs rises
         self.writes = []                   # (op, start, end) of every program and erase that took effect
-        self.on_write = None               # fn(op, start, end), called for each of them
+        self.on_write = on_write           # fn(op, start, end), called for each of them
 
     def cs(self, level):
         """Chip-select level (active low)."""
@@ -172,7 +211,8 @@ class SpiNor:
         self.selected = sel
 
     def config(self):
-        return len(self.data), self.jedec
+        guard = _policy_id(self.on_write, self.guard_id) if self.guard_id is not None else None
+        return len(self.data), self.jedec, self.streaming, guard
 
     def _addr(self):
         c = self.cmd
@@ -194,12 +234,20 @@ class SpiNor:
             return (self.jedec >> (8 * (3 - (n - 1)))) & 0xFF if n <= 4 else 0xFF
         if op == 0x05 and n > 1:
             return self.wel << 1
+        if self.streaming and op == 2 and self.wel and n > 4:
+            self._program(self._addr(), n - 5, b)
+            return 0xFF
+        if self.streaming and op in (0xB9, 0x01, 0x35, 0x31, 0x50):
+            return 0xFF
         if op == 0xAB and n > 4:
             return self.jedec & 0xFF
         if n == 1 and op not in (0x03, 0x0B, 0x9F, 0x05, 0x02, 0x06, 0x04, 0x20, 0x52, 0xD8, 0x60, 0xC7, 0xAB,
                                  0x81):
             self.unknown[op] = self.unknown.get(op, 0) + 1
         return 0xFF
+
+    def _program(self, addr, offset, byte):
+        self.data[(addr & ~255) | ((addr + offset) & 255)] &= byte
 
     def _end(self):
         c = self.cmd
@@ -223,9 +271,9 @@ class SpiNor:
         elif op == 0x02:
             if len(c) > 4 and self.wel:
                 a, n = self._addr(), len(c) - 4
-                page = a & ~0xFF
-                for i, byte in enumerate(c[4:]):
-                    self.data[page | ((a + i) & 0xFF)] &= byte
+                if not self.streaming:
+                    for i, byte in enumerate(c[4:]):
+                        self._program(a, i, byte)
                 if (a & 0xFF) + n > 0x100:
                     a, n = a & ~0xFF, 0x100
                 self._wrote(op, a, a + n)
@@ -237,7 +285,7 @@ class SpiNor:
 
     def _wrote(self, op, start, end):
         self.writes.append((op, start, end))
-        if self.on_write:
+        if self.on_write is not None:
             self.on_write(op, start, end)
 
     def save(self):
@@ -255,14 +303,17 @@ class Lcd:
 
     W = H = 128
 
-    def __init__(self, x_offset=0x20):
+    def __init__(self, x_offset=0x20, *, first_col=None):
+        if first_col is not None and (type(first_col) is not int or not 0 <= first_col <= 127 + x_offset):
+            raise ValueError("invalid initial column")
+        self.first_col = x_offset if first_col is None else first_col
         self.x_offset = x_offset
         self.frame = [0] * (self.W * self.H)
         self.selected = False
         self.data = 1
         self.cmd = None
         self.params = []
-        self.cols = (x_offset, 0x7F + x_offset)
+        self.cols = (self.first_col, 0x7F + x_offset)
         self.rows = (0, 0x7F)
         self.cur = None
         self.hi = None
@@ -274,7 +325,7 @@ class Lcd:
         self.selected = not level
 
     def config(self):
-        return self.W, self.H, self.x_offset
+        return self.W, self.H, self.x_offset, self.first_col
 
     def dc(self, level):
         self.data = 1 if level else 0
@@ -307,6 +358,25 @@ class Lcd:
             self._pixel((self.hi << 8) | b)
             self.hi = None
         return 0xFF
+
+    def xfer_many(self, data):
+        """Transmit a byte block, discarding responses and retaining an odd high byte."""
+        if not self.selected or not data:
+            return
+        if not self.data or self.cmd != 0x2C or self.cur is None:
+            for byte in data:
+                self.xfer(byte)
+            return
+        from struct import iter_unpack
+        block = memoryview(data)
+        if self.hi is not None:
+            self.xfer(block[0])
+            block = block[1:]
+        if len(block) % 2:
+            self.hi = block[-1]
+            block = block[:-1]
+        for word, in iter_unpack(">H", block):
+            self._pixel(word)
 
     def _pixel(self, v):
         c, r = self.cur

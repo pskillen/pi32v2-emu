@@ -40,6 +40,7 @@ pi32v2_emu/pi32v2.toml
 pi32v2_emu/routine.py
 pyproject.toml
 tests/run.py
+tests/test_buses.py
 tests/test_core.py
 tests/test_generation.py
 tests/test_machine.py
