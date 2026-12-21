@@ -151,6 +151,7 @@ class Machine:
         self._regions = {}
         self._devices = []
         self._fallback = None
+        self._plain = set()
         self._active = False
         self._batching = False
         self._skipped = 0
@@ -216,17 +217,46 @@ class Machine:
         self._devices.append(device)
         return device
 
+    def map_plain(self, base, size):
+        """Back part of a Plain fallback with non-executable native storage."""
+        self._check(base, size)
+        if type(self._fallback) is not Plain or any(base <= a < base + size for a in self._fallback.mem):
+            raise ValueError("expected an unused Plain fallback range")
+        self.core._map_data(base, size)
+        self._regions[base] = base + size, True, None
+        self._plain.add(base)
+
     def _access(self, addr, size, write, value):
         if self._fallback is None:
             off, _, dev = self._find(addr, size)
         else:
             _range(addr, size)
             off, dev = addr, self._fallback
+            spans = []
             for base, (end, _, mapped) in self._regions.items():
                 if mapped is None and base < addr + size and addr < end:
-                    return False  # never shadow flat memory, including ROM
-                if base <= addr < end:
+                    if base not in self._plain:
+                        return False  # never shadow RAM, ROM or aliases
+                    spans.append((max(base, addr), min(end, addr + size)))
+                elif base <= addr < end:
                     off, dev = addr - base, mapped
+            if spans:
+                if dev is not self._fallback:
+                    return False
+                # The core handles full native words. Split only fallback
+                # transfers across an edge. Keep a single owner per byte.
+                if write:
+                    for i in range(size):
+                        a = addr + i
+                        if not any(lo <= a < hi for lo, hi in spans):
+                            dev.write(a, 1, value >> (8 * i))
+                    for lo, hi in spans:
+                        self.core.poke(lo, value.to_bytes(8, "little")[lo - addr:hi - addr])
+                    return
+                data = bytearray(dev.read(addr, size).to_bytes(size, "little"))
+                for lo, hi in spans:
+                    data[lo - addr:hi - addr] = self.core.peek(lo, hi - lo)
+                return int.from_bytes(data, "little")
         if dev is None:
             return False
         return dev.write(off, size, value) if write else dev.read(off, size)

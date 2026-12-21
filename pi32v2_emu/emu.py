@@ -35,6 +35,7 @@ def lib():
         p, u32, u64, i = ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint64, ctypes.c_int
         sig = {
             "emu_new": (p, []), "emu_free": (None, [p]), "emu_reset": (None, [p]),
+            "emu_map_data": (i, [p, u32, u32]),
             "emu_map": (i, [p, u32, u32, i]), "emu_alias": (i, [p, u32, u32]),
             "emu_poke": (i, [p, u32, ctypes.c_char_p, u32]), "emu_peek": (i, [p, u32, ctypes.c_char_p, u32]),
             "emu_set_mmio": (None, [p, MMIO_FN, p]),
@@ -117,6 +118,12 @@ class Core:
         if self.L.emu_map(self.c, base, size, int(bool(writable))):
             raise ValueError(f"cannot map {base:#x}+{size:#x}")
         self._layout.append((base, size, bool(writable)))
+
+    def _map_data(self, base, size):
+        _range(base, size)
+        if self.L.emu_map_data(self.c, base, size):
+            raise ValueError(f"cannot map data {base:#x}+{size:#x}")
+        self._layout.append((base, size, "data"))
 
     def alias(self, base, target_base):
         _range(base)
