@@ -464,3 +464,21 @@ The check validates exact archive bytes, member types, paths and contents before
 Use unittest in tests, following [test_routine.py](tests/test_routine.py). Encode an original short guest, set an explicit execution budget and check both the return value and observable side effects. Include a failing input and check its precise stop reason. For example, the routine demo checks overflow in memory and times out a self-loop. Add each new module to the required list in tests/run.py and its path to FILES in preview.py. Run make check before committing and make check-dist afterward. Skips fail the suite.
 
 Contribute original project code under GPL-3.0-only. Include a small reproducible test with bug reports and fixes. Keep tests and examples source-only. Use invented input bytes and synthetic device state. Keep dumps, firmware, keys, personal data, proprietary tools and generated artefacts out of the tree. See [NOTICE.md](NOTICE.md) for GPLv3 project provenance and the pinned CC0 instruction table.
+
+## Viewer sessions
+
+`pi32v2_emu.viewer.Session` describes a trusted local adapter. Supply a name,
+rows of labelled keys with optional GTK shortcuts, and a fixed-size RGB888
+`Frame` of packed, immutable bytes. Convert panel orientation and colours
+inside the adapter. An optional `Skin` pairs an RGB image with an LCD aperture
+and non-overlapping key rectangles. Edges run from 0 to 1 relative to the
+image. Left and top edges are inclusive.
+
+Keep all calls on one thread. `set_key` changes one level. `reset` returns
+to the initial released state. `advance(max_steps, max_counts)` must respect
+both limits and return an `Advance` with elapsed steps, elapsed model counts
+(including idle time) and a reason. Use `budget` or `time` to continue.
+Other reasons and zero progress stop until reset. Choose a small `quantum`
+that bounds callback work. With a positive `rate` in counts per second,
+the controller paces against monotonic time and drops excess host delay.
+With `rate=None` each tick requests one full quantum.

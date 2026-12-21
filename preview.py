@@ -43,6 +43,7 @@ pi32v2_emu/machine.py
 pi32v2_emu/mini.py
 pi32v2_emu/pi32v2.toml
 pi32v2_emu/routine.py
+pi32v2_emu/viewer.py
 pyproject.toml
 tests/run.py
 tests/test_buses.py
@@ -53,6 +54,7 @@ tests/test_machine.py
 tests/test_mini.py
 tests/test_routine.py
 tests/test_soc.py
+tests/test_viewer.py
 preview.py
 """.split()
 PYTHON = [sys.executable, "-I"]
