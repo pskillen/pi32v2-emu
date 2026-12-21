@@ -17,6 +17,36 @@ make demo-machine
 
 For use outside this checkout, run `python3 -m pip install .` in a virtual environment. For an offline install with setuptools (65+) and wheel already available, add `--no-build-isolation --no-index`. The package ships source. The first Core construction builds a shared library in `~/.cache/pi32v2_emu`. Set `PI32V2_EMU_BUILD` before import to choose another trusted, writable cache. The build key covers sources, compiler version, CC, CFLAGS, Python version and architecture. Use a fresh cache after system library changes.
 
+### Package a native library for Linux
+
+To ship a compiler-free installation, first copy the complete Python
+package and its build inputs into a fresh, trusted staging tree. Run
+the following command on the target architecture with the intended
+compiler, flags and system libraries.
+
+```sh
+python3 -I -B staging/pi32v2_emu/_build.py --stage
+```
+
+This builds from scratch and adds `_native` beside `_build.py`. Ship
+that directory intact with the package, including matching source and
+license information. Stage after ordinary source installation. Do not
+strip or rewrite the library afterward. Use a trusted, stationary install
+tree with the package and native files owned by the same account. The
+native directory and files must be regular directories and files, with
+no symlinks, extra hard links to files or group or other write access.
+
+In each packaged process call `pi32v2_emu.build(require_installed=True)`
+before using a Core to catch a missing installation. A present native
+subtree is checked automatically and never falls back to the compiler.
+If the subtree is absent, ordinary source users retain the compiler
+cache described above.
+
+The manifest binds the six build inputs, machine architecture and library
+bytes. Its digest names the library directory for snapshot compatibility.
+Checks detect damage and mismatches. The distributor must authenticate
+the package itself and choose compatible system libraries.
+
 ## Interactive viewer
 
 The [UV-5R Mini companion](https://github.com/pskillen/uv5rmini-emu)

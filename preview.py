@@ -50,6 +50,7 @@ tests/test_buses.py
 tests/test_compiled.py
 tests/test_core.py
 tests/test_generation.py
+tests/test_installed.py
 tests/test_machine.py
 tests/test_routine.py
 tests/test_soc.py
