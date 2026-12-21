@@ -26,11 +26,13 @@ examples/cpu.py
 examples/machine.py
 examples/mini.py
 examples/routine.py
+examples/trace.py
 pi32v2_emu/CC0-1.0.txt
 pi32v2_emu/__init__.py
 pi32v2_emu/_build.py
 pi32v2_emu/ac695n.py
 pi32v2_emu/buses.py
+pi32v2_emu/debug.py
 pi32v2_emu/emu.c
 pi32v2_emu/emu.h
 pi32v2_emu/emu.py
@@ -167,14 +169,14 @@ def exercise(tmp, root):
 
         if tree == root:
             run("make", "PYTHON=" + sys.executable, "check", "demo-cpu", "demo-routine",
-                "demo-machine", "demo-mini", cwd=root)
+                "demo-machine", "demo-mini", "demo-trace", cwd=root)
         else:
             run(*PYTHON, "-m", "pip", "--isolated", "install", "--no-index", "--no-deps",
                 "--no-cache-dir", "--no-build-isolation", "--target", target, root)
             for folder in ("examples", "tests"):
                 shutil.copytree(root / folder, target / folder, ignore=shutil.ignore_patterns("__pycache__"))
             run(*PYTHON, target / "tests/run.py")
-            for name in ("cpu", "routine", "machine", "mini"):
+            for name in ("cpu", "routine", "machine", "mini", "trace"):
                 run(*PYTHON, "-c", "import runpy,sys; sys.path.insert(0,sys.argv.pop(1)); "
                     "runpy.run_path(sys.argv.pop(1), run_name='__main__')",
                     target, root / f"examples/{name}.py", "--installed")

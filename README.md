@@ -84,6 +84,38 @@ assert p.call(None, -1, 2, 0x8000) == 1
 - RETS holds an unmapped even sentinel from 0 to 0x07fffffe. Any transfer there counts as return, including a direct jump or the last permitted step. The runner borrows an existing breakpoint there or temporarily adds one. A breakpoint on the target blocks entry. Other host breakpoints remain active.
 - The default budget is 10,000 steps. Catch `CallError` and inspect `target`, `pc`, `steps` and `reason` for unknown symbols (current PC), breakpoints, faults, idle, stop requests, an early absolute step limit or timeout. Exhausting the budget elsewhere counts as timeout even if another stop would trigger before the next instruction. Invalid layouts, numeric targets and arguments raise ValueError or TypeError.
 
+### Find the first difference
+
+Run `make demo-trace` to replay the same call twice and compare it with a subtraction.
+The first difference appears at row 1, PC 0x1002. The arithmetic at 0x1000 has already
+run, so r0 now holds 12 in one run and 2 in the other. Both calls finish at the
+expected return breakpoint. The [example](examples/trace.py) also checks the stored word.
+
+```python
+from pi32v2_emu.debug import first_difference
+
+left, right = [], []
+p.core.restore(start)
+p.call("sum", 5, 7, 0x8000, budget=100, trace=left)
+p.core.restore(start)
+p.call("sum", 6, 7, 0x8000, budget=100, trace=right)
+assert first_difference(left, right).changes["r0"] == (5, 6)
+```
+
+Use the Program and snapshot from “Use your build”. Pass a fresh empty list and an explicit
+budget of 1–4096. The ordinary 10,000-step default exceeds the trace cap. Calls still
+return r0 or raise CallError. On failure the list contains the completed steps before
+the stop. A faulting instruction has no row. Capture the exception, CPU status, error,
+final PC and relevant memory before another run. Equal traces can have different final effects.
+
+Each row is `(pc, [r0, …, r15], sp, rets, psr)` before one instruction or parallel pair.
+`first_difference` also accepts Core and Machine trace lists. It returns None for equal rows
+or a Difference with zero-based index, left_pc, right_pc and changes mapping field names
+to value pairs. A missing row has PC None and an empty changes mapping. Rows contain
+no instruction bytes. Decode against the original fixed image when explaining earlier PCs.
+Machine idle jumps add time without rows. See `make demo-mini` for separate chip-select
+edges from board.events with model clocks alongside the final run time.
+
 ## CPU interface
 
 ```python
@@ -425,7 +457,7 @@ make check-dist
 
 Both targets rebuild the same local archive and print its SHA-256. Record the printed source commit separately. [preview.py](preview.py) lists each file and writes sorted regular files with fixed ownership, mode and epoch timestamps using USTAR and gzip level 9. Compare bytes with the same Python and zlib versions. Git checkouts require the listed contents to match HEAD and reject inventory drift in HEAD or the index. Only the workflow and ignore rules stay checkout-only. Commit reviewed changes before exporting. Ignored build products and untracked files are never selected. In a fresh unpack the same targets work without Git, checking required files and round-trip consistency. Verify the expected hash separately before using received source.
 
-The check validates exact archive bytes, member types, paths and contents before writing into a fresh directory. It re-exports there, runs the tests and four demos, installs offline into a separate directory and repeats with isolated Python and a second empty build cache. Compare the two generated C hashes and look for two successful test summaries. Expected rejection messages come from disposable negative tests. A missing table or test fails with “missing required regular file”, a new tracked path with “review tracked paths”, and a missing compiler with a file lookup error for cc.
+The check validates exact archive bytes, member types, paths and contents before writing into a fresh directory. It re-exports there, runs the tests and five demos, installs offline into a separate directory and repeats with isolated Python and a second empty build cache. Compare the two generated C hashes and look for two successful test summaries. Expected rejection messages come from disposable negative tests. A missing table or test fails with “missing required regular file”, a new tracked path with “review tracked paths”, and a missing compiler with a file lookup error for cc.
 
 ### Write a mandatory test
 
