@@ -199,3 +199,106 @@ class BoardTests(unittest.TestCase):
         send("0000000000000010")
         self.assertEqual(m.rf.writes, [(48, 2)])
         self.assertEqual(m.rf.tx_writes, 0)
+
+
+def partial(native):
+    m = board(native=native, history=7)
+    m.set_key("9", True)
+    m.receive(rssi=150, status=2)
+    m.gpio.write(0, 4, 0)
+    clock(m.spi1, 6)
+    m.gpio.write(0, 4, 8)
+    m.gpio.write(0, 4, 0)
+    clock(m.spi1, 2, 0, 0, 0, 44)
+    m.lcd.cs(0)
+    m.lcd.dc(0)
+    m.lcd.xfer(0x2c)
+    m.lcd.dc(1)
+    m.lcd.xfer(0x12)
+    m.rf.cs(0)
+    m.rf.clk(1)
+    m.uarts[1].write(12, 4, 65)
+    m.dma_write(0, b"ram!")
+    m.core_regs.write(0xf4, 4, 10)
+    m.core_regs.write(0xec, 4, 1)
+    m.run(10, until=4)
+    return m
+
+
+def finish(m):
+    m.gpio.write(0, 4, 8)
+    m.lcd.xfer(0x34)
+    m.rf.clk(1)
+    m.uarts[1].write(12, 4, 66)
+    m.run(10, until=11)
+    return m.export_state()
+
+
+class BoardTransfer(unittest.TestCase):
+    def test_partial_transactions(self):
+        for native in ((), NATIVE):
+            src = partial(native)
+            state = src.export_state()
+            expected = finish(src)
+            dst = board(native=native, history=7)
+            events = []
+            dst.ext_flash.on_write = lambda *args: events.append(args)
+            for i in range(2):
+                dst.import_state(state)
+                self.assertEqual(dst.export_state(), state)
+                self.assertEqual(len(events), i)
+                self.assertEqual(finish(dst), expected)
+                self.assertEqual(len(events), i + 1)
+                self.assertEqual(dst.ext_flash.data[0], 44)
+                self.assertEqual(dst.lcd.pixel(0, 0), 0x1234)
+                self.assertEqual(dst.uarts[1].tx, b"AB")
+                self.assertEqual(dst.keypad.pressed, {"9"})
+                self.assertEqual(len(dst.rf.bits), 2)
+                self.assertEqual(dst.now, 11)
+
+    def test_configuration(self):
+        state = partial(NATIVE).export_state()
+        for different in (board(history=7), board(native=NATIVE, history=8)):
+            before = different.export_state()
+            self.assertRaises(ValueError, different.import_state, state)
+            self.assertEqual(different.export_state(), before)
+        dst = board(native=NATIVE, history=7)
+        for field in ("schema", "jedec"):
+            prior = getattr(dst.ext_flash, field, 1)
+            setattr(dst.ext_flash, field, 99)
+            self.assertRaises(ValueError, dst.import_state, state)
+            setattr(dst.ext_flash, field, prior)
+        dst.gpio.parts.reverse()
+        self.assertRaises(ValueError, dst.import_state, state)
+
+    def test_fresh_interpreter(self):
+        import marshal
+        import subprocess
+        import sys
+        from pathlib import Path
+
+        # Both ends are this test. The pipe only carries locally produced data.
+        code = """
+import marshal, sys
+from pathlib import Path
+root = Path(sys.argv[1])
+sys.path[:0] = [str(root), str(root / 'tests')]
+from test_mini import board, finish, NATIVE
+from examples.machine import timer_guest
+m = board(native=NATIVE, history=7)
+t = timer_guest()
+a, b = marshal.load(sys.stdin.buffer)
+m.import_state(a)
+t.import_state(b)
+t.run(2)
+marshal.dump((finish(m), t.export_state()), sys.stdout.buffer)
+"""
+        from examples.machine import timer_guest
+        src = partial(NATIVE)
+        timer = timer_guest()
+        timer.run(10, until=11)
+        data = marshal.dumps((src.export_state(), timer.export_state()))
+        out = subprocess.check_output([sys.executable, "-I", "-c", code, str(Path(__file__).resolve().parents[1])],
+                                      input=data)
+        timer.run(2)
+        self.assertEqual(marshal.loads(out), (finish(src), timer.export_state()))

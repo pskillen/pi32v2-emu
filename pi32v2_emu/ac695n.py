@@ -105,6 +105,9 @@ class CoreRegs(Device):
         self.h.core.native_tick(self.base + self.TT)
         self._tt_push()
 
+    def config(self):
+        return self.native
+
     def _tt_pull(self):
         if self.native:
             self.tcon, self.tcnt, self.tprd, self.t0 = self.h.core.tick_get()
@@ -387,7 +390,7 @@ class JlUart(Device):
         self.sent = 0
 
     def config(self):
-        return self.irq
+        return self.irq, self.MAX_TX
 
     def _send(self, data):
         self.sent += len(data)
@@ -442,6 +445,9 @@ class JlMmuRegs(Plain):
         super().__init__()
         self.native = native
 
+    def config(self):
+        return self.native
+
     def write(self, off, size, value):
         old = self.save()
         super().write(off, size, value)
@@ -457,6 +463,9 @@ class JlMmuRegs(Plain):
 class JlMmu(Device):
     def __init__(self, regs):
         self.regs = regs
+
+    def config(self):
+        return self.regs.base
 
     def _addresses(self, off, size):
         tlb = self.regs.read(4, 4)
@@ -520,6 +529,9 @@ class AC695N(Machine):
         if "mmu" in self.native and base < 0x100000:
             raise ValueError("native MMU physical pages must remain flat")
         return super().add_device(base, size, device)
+
+    def config(self):
+        return self.hz, tuple(sorted(self.native))
 
     def _config(self):
         return self.native, super()._config()

@@ -534,3 +534,228 @@ class Reentry(unittest.TestCase):
             m.core.pc = 2
             self.assertEqual(m.run_batches(1).pc, 4)
             self.assertIsNone(m.core.mmio_error)
+
+
+class Transfer(unittest.TestCase):
+    def test_sleep_pending_and_local_controls(self):
+        src = timer_guest()
+        src.run(10, until=11)
+        state = src.export_state()
+        expected = src.run(2, trace=True)
+        dst = timer_guest()
+        token = dst.snapshot()
+        dst.core.add_breakpoint(BASE + 8)
+        dst.core.set_limit(4)
+        dst.import_state(state)
+        self.assertEqual(dst.export_state(), state)
+        self.assertEqual(dst.run(5).reason, "break")
+        dst.core.del_breakpoint(BASE + 8)
+        self.assertEqual(dst.run(2).reason, "limit")
+        dst.core.set_limit(0)
+        for _ in range(2):
+            dst.import_state(state)
+            self.assertEqual(dst.run(2, trace=True), expected)
+            self.assertEqual(dst.export_state(), src.export_state())
+        dst.restore(token)
+        self.assertEqual(dst.now, 0)
+        self.assertRaises(ValueError, dst.restore, src.snapshot())
+
+    def test_corruption_and_incompatibility(self):
+        def build(image=NOP, size=4, reverse=False, fallback=True):
+            m = Machine()
+            m.map_rom(0, image)
+            m.map_ram(16, 4)
+            for addr in ((64, 32) if reverse else (32, 64)):
+                m.add_device(addr, size, Plain())
+            if fallback:
+                m.set_fallback(Plain())
+            else:
+                m.add_device(96, 4, Plain())
+            return m
+
+        src = build()
+        src.dma_write(16, b"data")
+        src._fallback.write(200, 1, 9)
+        src.run_batches(1)
+        state = src.export_state()
+        dst = build()
+        dst.import_state(state)
+        self.assertEqual(dst._fallback.read(200, 1), 9)
+        dst._fallback.write(200, 1, 0)
+        self.assertEqual(src.export_state(), state)
+        for target in (build(image=IDLE), build(size=5), build(reverse=True), build(fallback=False)):
+            before = target.export_state()
+            with self.assertRaises(ValueError):
+                target.import_state(state)
+            self.assertEqual(target.export_state(), before)
+        for i, bad in enumerate((2, bytes(32), state[2][:-1], -1, 1, (), bytes(32))):
+            before = dst.export_state()
+            with self.assertRaises(ValueError):
+                dst.import_state(state[:i] + (bad,) + state[i + 1:])
+            self.assertEqual(dst.export_state(), before)
+        damaged = state[2][:-1] + bytes([state[2][-1] ^ 1])
+        self.assertRaises(ValueError, dst.import_state, state[:2] + (damaged,) + state[3:])
+        self.assertEqual(dst.export_state(), before)
+        self.assertRaises(ValueError, dst.import_state, state[:-1])
+        self.assertRaises(ValueError, dst.import_state, dst.snapshot())
+        state[5][-1][200] = 42
+        self.assertRaises(ValueError, dst.import_state, state)
+        self.assertEqual(dst._fallback.read(200, 1), 0)
+        self.assertEqual(src._fallback.read(200, 1), 9)
+
+    def test_reject_before_device_load(self):
+        calls = []
+
+        class Meter(Plain):
+            def load(self, data):
+                calls.append(data)
+                super().load(data)
+
+        class Other(Meter):
+            pass
+
+        def build(cls, image):
+            m = Machine()
+            m.map_rom(0, image)
+            m.add_device(32, 4, cls())
+            return m
+
+        state = build(Meter, NOP).export_state()
+        for m in (build(Other, NOP), build(Meter, IDLE)):
+            with self.assertRaises(ValueError):
+                m.import_state(state)
+        self.assertEqual(calls, [])
+
+    def test_counted_loop_and_layout(self):
+        loop = NOP + enc("add.ri.neg7", r=3, n=127) + enc("bnez", r=3, n=253)
+        src, dst = Machine(), Machine()
+        for m in (src, dst):
+            m.map_rom(0, loop)
+            m.map_ram(16, 8)
+        src.core.add_counted_loop(0)
+        src.core.set_reg(3, 100)
+        src.run_batches(4)
+        state = src.export_state()
+        self.assertRaises(ValueError, dst.import_state, state)
+        dst.core.add_counted_loop(0)
+        dst.import_state(state)
+        self.assertEqual(dst.run_batches(296), src.run_batches(296))
+        self.assertEqual(dst.export_state(), src.export_state())
+        dst.alias(32, 16)
+        self.assertRaises(ValueError, dst.import_state, state)
+
+    def test_device_contract_and_rollback(self):
+        class Gate(Plain):
+            reject = False
+            mode = 1
+
+            def config(self):
+                return self.mode
+
+            def load(self, data):
+                super().load(data)
+                if self.reject and self.mem:
+                    raise ValueError("rejected")
+
+        src, dst = Machine(), Machine()
+        for m in (src, dst):
+            m.map_ram(0, 8)
+            m.add_device(32, 4, Plain())
+            m.add_device(64, 4, Gate())
+        src.core.poke(0, NOP)
+        src.run(1)
+        for d in src._devices:
+            d.write(0, 1, 3)
+        gate = dst._devices[1]
+        state = src.export_state()
+        for option in ("mode", "schema", "reject"):
+            setattr(gate, option, 2)
+            before = dst.export_state()
+            with self.assertRaises(ValueError):
+                dst.import_state(state)
+            self.assertEqual(dst.export_state(), before)
+            delattr(gate, option)
+        dst.import_state(state)
+        self.assertEqual(dst.export_state(), state)
+        gate.mem[4] = lambda: None
+        with self.assertRaises(ValueError):
+            dst.export_state()
+
+    def test_state_during_execution(self):
+        class Busy(Device):
+            def write(dev, off, size, value):
+                for fn, args in ((m.import_state, (state,)), (m.export_state, ()), (m.restore, (token,))):
+                    with self.assertRaises(ValueError):
+                        fn(*args)
+
+        m = Machine()
+        m.map_rom(0, STORE)
+        m.add_device(32, 4, Busy())
+        m.core.set_reg(0, 32)
+        token = m.snapshot()
+        state = m.export_state()
+        self.assertEqual(m.run_batches(1).steps, 1)
+        m.import_state(state)
+        self.assertEqual(m.run(1).steps, 1)
+
+    def test_invalid_data_trees(self):
+        import sys
+
+        calls = []
+
+        class Buffer(Device):
+            options = None
+            data = None
+
+            def config(self):
+                return self.options
+
+            def save(self):
+                return self.data
+
+            def load(self, data):
+                calls.append(data)
+                self.data = data
+
+        m = Machine()
+        m.map_rom(0, NOP)
+        dev = m.add_device(32, 4, Buffer())
+        state = m.export_state()
+        loop = []
+        loop.append(loop)
+        mapping = {}
+        mapping["back"] = mapping
+        child = []
+        parent = (child,)
+        child.append(parent)
+        deep = None
+        for _ in range(sys.getrecursionlimit() + 1):
+            deep = [deep]
+
+        for bad in (loop, mapping, parent, deep):
+            with self.assertRaises(ValueError):
+                m.import_state(state[:5] + ((bad,), state[6]))
+            self.assertEqual(m.export_state(), state)
+            for field in ("data", "options"):
+                setattr(dev, field, bad)
+                with self.assertRaises(ValueError):
+                    m.export_state()
+                setattr(dev, field, None)
+                self.assertEqual(m.export_state(), state)
+        self.assertEqual(calls, [])
+        m.import_state(state)
+        self.assertEqual(calls, [None])
+        self.assertEqual(m.step().steps, 1)
+
+    def test_shared_acyclic_data(self):
+        m = Machine()
+        dev = m.add_device(32, 4, Plain())
+        shared = [None, False, 3, "value", b"bytes", ({"key": 4},)]
+        dev.mem = {0: shared, 1: shared}
+        state = m.export_state()
+        shared.append(5)
+        for _ in range(2):
+            m.import_state(state)
+            self.assertEqual(dev.mem[0], shared[:-1])
+            dev.mem[0].append(6)
+            self.assertEqual(dev.mem[1], shared[:-1])

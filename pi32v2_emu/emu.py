@@ -362,10 +362,18 @@ class Core:
         payload = buf.raw
         return self._digest(payload) + payload
 
-    def load(self, state):
-        if len(state) != self.state_size() or self._digest(state[32:]) != state[:32]:
+    def _validate_state(self, state):
+        if len(state) != self.state_size():
+            raise ValueError("snapshot does not fit this core")
+        payload = state[32:]
+        if self._digest(payload) != state[:32]:
             raise ValueError("invalid snapshot or incompatible build, layout, image or options")
-        state = state[32:]
+        return payload
+
+    def load(self, state):
+        self._load_payload(self._validate_state(state))
+
+    def _load_payload(self, state):
         self.mmio_error = None
         if self.L.emu_load(self.c, state, len(state)):
             raise ValueError("snapshot does not fit this core's memory map")

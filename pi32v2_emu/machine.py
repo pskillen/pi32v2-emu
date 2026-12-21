@@ -1,7 +1,10 @@
 """Deterministic single-core machines for trusted guests and devices."""
 from copy import deepcopy
 from dataclasses import dataclass
-from functools import wraps
+from functools import cache, wraps
+from hashlib import sha256
+import marshal
+from pathlib import Path
 from weakref import WeakKeyDictionary
 
 from .emu import BREAK, FAULT, IDLE, STOPPED, Core, _range, _unsigned
@@ -18,6 +21,57 @@ class RunResult:
 
 class _Snapshot:
     __slots__ = ("__weakref__",)
+
+
+_STATE_VERSION = 1
+
+
+@cache
+def _model_build():
+    root = Path(__file__).parent
+    files = ("emu.py", "machine.py", "ac695n.py", "buses.py", "mini.py")
+    return sha256(b"".join(sha256((root / f).read_bytes()).digest() for f in files)).digest()
+
+
+def _data(value):
+    """Detach plain data without invoking custom copying or decoding hooks."""
+    try:
+        return _detach(value, set())
+    except RecursionError as exc:
+        raise ValueError("machine state nested too deeply") from exc
+
+
+def _detach(value, ancestors):
+    kind = type(value)
+    if value is None or kind in (int, bool, str, bytes):
+        return value
+    if kind not in (tuple, list, dict):
+        raise ValueError("unsupported machine state data")
+    # Track only the current path. Sibling references get independent copies.
+    key = id(value)
+    if key in ancestors:
+        raise ValueError("cyclic machine state")
+    ancestors.add(key)
+    try:
+        if kind is dict:
+            return {_detach(k, ancestors): _detach(v, ancestors) for k, v in value.items()}
+        return kind(_detach(item, ancestors) for item in value)
+    finally:
+        ancestors.remove(key)
+
+
+def _digest(data):
+    # Format 2 records values without process-dependent object references.
+    # Only encode local data. There is no decoder at this API boundary.
+    try:
+        return sha256(marshal.dumps(data, 2)).digest()
+    except RecursionError as exc:
+        raise ValueError("machine state nested too deeply") from exc
+
+
+def _component(obj):
+    cls = type(obj)
+    return cls.__module__, cls.__qualname__, getattr(obj, "schema", 1), obj.config()
 
 
 class Device:
@@ -74,7 +128,7 @@ class Plain(Device):
 
 
 def _scheduler(method):
-    """Guard the whole call, including deadline queries and ticks between slices."""
+    """Keep execution and state recovery exclusive, including device callbacks."""
     @wraps(method)
     def guarded(self, *args, **kwargs):
         if self._active:
@@ -89,6 +143,8 @@ def _scheduler(method):
 
 
 class Machine:
+    schema = 1
+
     def __init__(self):
         self.core = Core()
         self.core.set_mmio(self._access)
@@ -353,6 +409,7 @@ class Machine:
         self._snapshots[token] = (self.core.snapshot(), self._skipped, self._sleeping, deepcopy(data))
         return token
 
+    @_scheduler
     def restore(self, token):
         # Only accept live handles issued by this machine. Device payloads never
         # escape, and load receives fresh copies even on repeated restores.
@@ -367,3 +424,58 @@ class Machine:
         self.core.set_skipped(skipped)
         for dev, state in zip(self._devices, states, strict=True):
             dev.load(state)
+
+    def config(self):
+        """Fixed profile options for compatible state transfer."""
+        return ()
+
+    def _signature(self):
+        devices = []
+        for dev in self._devices:
+            region = None if dev is self._fallback else (dev.base, self._regions[dev.base][0])
+            devices.append((region, _component(dev)))
+        return _digest(_data((_model_build(), _component(self), devices)))
+
+    @_scheduler
+    def export_state(self):
+        """Return detached data for a trusted, compatible Machine."""
+        signature = self._signature()
+        cpu = self.core.save()
+        states = _data(tuple(d.save() for d in self._devices))
+        fields = self._skipped, self._sleeping, states
+        # Core already binds its payload and host configuration to this digest.
+        checksum = _digest((_STATE_VERSION, signature, cpu[:32], *fields))
+        return _STATE_VERSION, signature, cpu, *fields, checksum
+
+    @_scheduler
+    def import_state(self, state):
+        """Restore a trusted local export. Call only between runs."""
+        if type(state) is not tuple or len(state) != 7:
+            raise ValueError("invalid machine state")
+        version, signature, cpu, skipped, sleeping, states, checksum = state
+        if (type(version) is not int or version != _STATE_VERSION or
+                type(signature) is not bytes or signature != self._signature() or
+                type(cpu) is not bytes or type(checksum) is not bytes or
+                type(skipped) is not int or not 0 <= skipped < 2**64 or
+                type(sleeping) is not bool or type(states) is not tuple or
+                len(states) != len(self._devices)):
+            raise ValueError("incompatible machine state")
+        states = _data(states)
+        if _digest((version, signature, cpu[:32], skipped, sleeping, states)) != checksum:
+            raise ValueError("damaged machine state")
+        payload = self.core._validate_state(cpu)
+
+        # Load devices first so rejection leaves CPU and host controls intact.
+        # Their contract requires accepting their own saved state silently.
+        undo = []
+        try:
+            for dev, saved in zip(self._devices, states, strict=True):
+                undo.append((dev, _data(dev.save())))
+                dev.load(saved)
+        except BaseException:
+            for dev, prior in reversed(undo):
+                dev.load(prior)
+            raise
+        self.core._load_payload(payload)
+        self._skipped, self._sleeping = skipped, sleeping
+        self.core.set_skipped(skipped)

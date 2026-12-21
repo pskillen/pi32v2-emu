@@ -185,6 +185,31 @@ Register each Device instance once. `attach` sets h and base. Reads take a byte 
 
 `snapshot()` returns an opaque handle valid only on its originating machine. Keep it alive for repeated `restore(handle)`. Handles hold CPU, writable memory, IRQ state, skipped time, sleep and device data. A foreign or malformed handle, changed device schema or configuration, changed image, Core layout, build or options fails before loading. There is no file format. Store all mutable state including deadlines in deepcopy-safe values from `save`. Supply fixed configuration through `config()` and bump `schema` when changing the state format. Trusted devices must accept their own saved state in `load` without raising, triggering callbacks or changing other devices. Host limits, breakpoints and observers stay attached. Restore clears stop requests. Host output already observed stays visible and can repeat on replay. UART history belongs to device state.
 
+### Reusing state in another local machine
+
+Use `export_state()` and `import_state(data)` between runs for a trusted local cache. For example, to resume the same guest in a new instance:
+
+```python
+from pi32v2_emu import Mini
+from pi32v2_emu.encoding import enc
+
+image = enc("idle")
+first = Mini(image, base=0x400000, history=8)
+first.set_key("UP", True)
+first.run(5, until=10)
+data = first.export_state()
+second = Mini(image, base=0x400000, history=8)
+second.import_state(data)
+assert second.now == 10 and second.keypad.pressed == {"UP"}
+```
+
+The version 1 export is an opaque tuple of detached data. A trusted caller can store it and supply it in another process with the same build. Preserve exact types, dictionary order and contents. Never decode untrusted cache data. The checksum detects accidental corruption and provides no authentication. Keep the package sources fixed while running.
+
+- Compatibility checks include the source bytes of the CPU binding, Machine, AC695N, buses and Mini, plus Core's existing build key, ordered mapping, read-only image and options including registered loop heads and native notifications. Machine and ordered devices bind module and qualified class names, schema, fixed configuration, address ranges and fallback role. Nested parts, SPI slaves and event history capacity must match. Recreate equivalent wiring and observers locally. Callback objects stay on the recipient.
+- State includes writable memory, CPU and device state, skipped clocks and sleep. Restore retains the recipient's limits and breakpoints, clears stop requests and Core diagnostics, and preserves its live snapshot handles. Repeated imports do not share mutable state. Import, export and token restore reject calls during execution.
+- Custom profiles and devices should return fixed options from `config()` and change `schema` on incompatible changes. Include all relevant external wiring and model versions in the caller's cache key. Custom implementations are identified by name and declared contract. Use stable importable names across processes. For transfer, config and saved data must be acyclic trees of exact built-in None, bool, int, str, bytes, list, tuple and dict values. Use bytes for buffers. Avoid shared object identity and keep dictionary order deterministic.
+- A mismatched or damaged export raises ValueError before device loading. Trusted devices must save without side effects, load silently without relying on peer or CPU state, and always accept their own saved values. If a load raises, Machine reloads the affected devices' previous values in reverse order before propagating the exception. Discard the target if a device violates this contract. Recreate stale caches from a fresh boot.
+
 ### AC695N coverage
 
 `AC695N(image_bytes, base=..., entry=..., adc_values={3: 420}, efuse=None, native=())` maps a read-only program at a caller-selected address, defaulting entry to base. The caller sets up registers, stack, vectors and IRQ enables. These inferred conventions support synthetic tests, with no boot or cycle-accuracy guarantee.
