@@ -99,6 +99,30 @@ class Execute(unittest.TestCase):
         c.run(1)
         self.assertEqual(c.pc, BASE + 2)
 
+    def test_backward_short_call(self):
+        # The linked example calls ten bytes back from the following PC.
+        # Also cover the most negative signed eight-bit halfword displacement.
+        for raw, delta in [(251, -10), (128, -256)]:
+            c = core_with(enc("call.s", n=raw), r0=17, rets=0x4000, psr=0xb)
+            before = c.r, c.get_reg("sp"), c.get_reg("psr")
+            self.assertEqual(c.step(), 1)
+            self.assertEqual((c.pc, c.get_reg("rets")), (BASE + 2 + delta, BASE + 2))
+            self.assertEqual((c.r, c.get_reg("sp"), c.get_reg("psr")), before)
+
+    def test_save_rets_and_pop_directly_to_pc(self):
+        c = core_with(enc("push.rets") + enc("pop.pc"), rets=0x07fffffe, r1=23, psr=0xd)
+        c.poke(0x7ff8, b"!" * 12)
+        before = c.r, c.get_reg("psr")
+        self.assertEqual(c.step(), 1)
+        self.assertEqual((c.get_reg("sp"), c.pc), (0x7ffc, BASE + 2))
+        self.assertEqual(c.peek(0x7ff8, 12), b"!!!!" + bytes.fromhex("fe ff ff 07") + b"!!!!")
+        self.assertEqual((c.r, c.get_reg("psr")), before)
+        # A nested call replaces RETS. The pop must still use the saved word.
+        c.set_reg("rets", 0x2000)
+        self.assertEqual(c.step(), 1)
+        self.assertEqual((c.get_reg("sp"), c.pc, c.get_reg("rets")), (0x8000, 0x07fffffe, 0x2000))
+        self.assertEqual((c.r, c.get_reg("psr")), before)
+
     def test_push_pop_round_trip(self):
         code = enc("push.rets_rl", l=4) + enc("li.u8", r=4, n=0) + enc("pop.pc_rl", l=4)
         c = core_with(code, r4=0x1234, rets=0x2000)

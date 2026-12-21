@@ -98,8 +98,12 @@ class Program:
             raise ValueError(f"{label} {address:#x} outside image [{self._base:#x}, {self._end:#x})")
         return address
 
-    def call(self, target=None, *args: int, budget: int = 10000) -> int:
-        """Call entry, symbol or absolute address. Leave guest side effects visible."""
+    def call(self, target=None, *args: int, budget: int = 10000, trace: list | None = None) -> int:
+        """Call entry, symbol or absolute address. Leave guest side effects visible.
+
+        Supply an empty list and budget <= 4096 for completed pre-step rows,
+        including those before a CallError.
+        """
         cpu = self.core
         if target is None:
             target = self._entry
@@ -113,6 +117,11 @@ class Program:
             raise ValueError("expected zero to four integer arguments")
         if type(budget) is not int or not 1 <= budget < 2**64:
             raise ValueError("budget must be a positive 64-bit step count")
+        if trace is not None:
+            if type(trace) is not list or trace:
+                raise ValueError("trace must be an empty list")
+            if budget > 4096:
+                raise ValueError("trace budget must be at most 4096 steps")
         if address in cpu.breakpoints:
             # Core.run would bypass a breakpoint on its first instruction.
             raise CallError(target, "breakpoint", address, 0)
@@ -125,7 +134,11 @@ class Program:
             cpu.set_reg("rets", self._sentinel)
             for index, value in enumerate(args):
                 cpu.set_reg(index, value & 0xffffffff)
-            steps = cpu.run(budget)
+            if trace is None:
+                steps = cpu.run(budget)
+            else:
+                steps, rows = cpu.run(budget, trace=True)
+                trace.extend(rows)
             # The last step may land on the trap before Core checks breakpoints.
             if steps and cpu.pc == self._sentinel and cpu.status in (BREAK, OK):
                 return cpu.get_reg("r0")

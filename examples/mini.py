@@ -89,8 +89,9 @@ def demo(native=()):
             raise AssertionError((pulse, dc))
         if m.int_flash.writes or m.ext_flash.writes or m.rf.tx_writes or m.rf.writes:
             raise AssertionError("unexpected device write")
+        edges = [(clock, level) for clock, pin, level in m.events if pin == CS_LCD]
         print(f"{native or 'reference'} {key or 'released'} {result.reason} at {result.now}, "
-              f"4096 × {colour:#06x}, CS {pulse}, RSSI {m.rf.value(0x67)}, no NOR or RF writes")
+              f"4096 × {colour:#06x}, CS (clock, level) {edges}, RSSI {m.rf.value(0x67)}, no NOR or RF writes")
     return m
 
 
