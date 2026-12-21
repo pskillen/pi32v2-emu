@@ -8,51 +8,9 @@ if "--installed" not in sys.argv:
 from pi32v2_emu import Mini, IDLE
 from pi32v2_emu.ac695n import P33
 from pi32v2_emu.mini import GPIO, SPI1, CS_LCD, PORT_R
-from pi32v2_emu.encoding import enc
+from pi32v2_emu.viewer_mini import BASE, guest
 
-BASE = 0x400000
 NATIVE = ("tick", "ipmask", "p33", "mmu")
-COLUMN = 4
-
-
-def guest():
-    code = []
-
-    def emit(name, **args):
-        code.append(enc(name, **args))
-
-    def store(base, offset, value):
-        emit("li.u8" if value < 256 else "li.u32", r=0, n=value)
-        emit("st.w", b=base, n=offset // 4, d=0)
-
-    def dc(data):
-        store(4, 8, 0)
-        store(4, 8, 1)
-        for byte in (0, PORT_R, 2 if data else 0):
-            store(4, 12, byte)
-            store(4, 8, 17)
-        store(4, 8, 0)
-
-    # R1..R5 point to ports A/B/C, P33 and SPI1.
-    store(1, 0, 0x388)  # PA6 low, other rows and external flash select high
-    store(3, 8, 0x3C)
-    emit("ld.w", b=3, n=1, d=6)
-    # PC4 low selects RAM 0, high selects RAM 8192.
-    for operation, operand in (("lsr.rr", COLUMN), ("and.rr", 1), ("lsl.rr", 13)):
-        emit("li.u8", r=0, n=operand)
-        emit(operation, d=6, s=0)
-    store(2, 0, 0)
-    for command, params in ((0x2A, (0, 64, 0, 127)), (0x2B, (0, 32, 0, 95)), (0x2C, ())):
-        dc(False)
-        store(5, 8, command)
-        dc(True)
-        for byte in params:
-            store(5, 8, byte)
-    emit("st.w", b=5, n=3, d=6)
-    store(5, 16, 8192)
-    store(2, 0, 32)
-    emit("idle")
-    return b"".join(code), len(code)
 
 
 def demo(native=()):

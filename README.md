@@ -482,3 +482,9 @@ Other reasons and zero progress stop until reset. Choose a small `quantum`
 that bounds callback work. With a positive `rate` in counts per second,
 the controller paces against monotonic time and drops excess host delay.
 With `rate=None` each tick requests one full quantum.
+
+Use `python3 -m pi32v2_emu.viewer_mini --check` for a finite headless replay.
+The looping sample shares its guest with `make demo-mini`. It scans the
+Exit/Down/Up/Menu row once per iteration and selects a green tile while UP
+is held, blue otherwise. The guest writes a 64×64 square via SPI DMA.
+The one-shot demo still ends with IDLE.
