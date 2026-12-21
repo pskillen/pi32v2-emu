@@ -30,7 +30,12 @@ for the emulator or `python3 -m pi32v2_emu.viewer_mini --check`.
 Hold the Up arrow or the **Up** button. The guest turns its blue square
 green on the next scan. The other buttons demonstrate key levels. Tab to a
 key and hold Space to operate it without a mouse. Losing window focus
-releases all keys. Pause freezes execution but still accepts key changes.
+releases all keys. After focus loss or reset, held keyboard shortcuts stay
+disarmed until the window sees a key-up. If you let go elsewhere, press and
+release the indicated key once to rearm it. Space and Return operate the
+focused keypad button first, then fall back to any assigned shortcut.
+
+Pause freezes execution but still accepts key changes.
 Step requests one instruction. Reset releases keys and leaves the display
 blank and paused until you run the guest again. The demo runs one scan per
 tick without a real-time target.

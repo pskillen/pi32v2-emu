@@ -4,6 +4,29 @@ from time import monotonic
 from .viewer import Controller
 
 
+class Keyboard:
+    """Keep a binding until a physical release, even across focus changes."""
+    def __init__(self, control):
+        self.control = control
+        self.physical = {}
+
+    def press(self, code, name, focus):
+        if code in self.physical:
+            return True
+        key = self.control.shortcuts.get(name.casefold())
+        if focus is not None and name in ("space", "Return", "KP_Enter"):
+            key = focus
+        if key is None:
+            return False
+        self.physical[code] = name
+        self.control.down(code, key)
+        return True
+
+    def release(self, code):
+        self.physical.pop(code, None)
+        self.control.up(code)
+
+
 def show(session):
     """Open one blocking local window. Propagate adapter failures to the caller."""
     try:
@@ -19,6 +42,7 @@ def show(session):
         raise SystemExit("Viewer needs a graphical display")
 
     control = Controller(session)
+    bindings = Keyboard(control)
     loop = GLib.MainLoop()
     window = Gtk.Window(title=session.name, default_width=840, default_height=600)
     layout = Gtk.Box(spacing=18)
@@ -131,7 +155,10 @@ def show(session):
         status.set_text(f"{state}\n{control.steps:,} steps\n{control.counts:,} counts")
 
     def highlight():
-        held.set_text("Holding " + ", ".join(sorted(control.held)) if control.held else "No keys held")
+        text = "Holding " + ", ".join(sorted(control.held)) if control.held else "No keys held"
+        if bindings.physical and not control.held:
+            text += "\nRelease to rearm: " + ", ".join(bindings.physical.values())
+        held.set_text(text)
         for key, widget in buttons.items():
             if key in control.held:
                 widget.add_css_class("suggested-action")
@@ -185,28 +212,18 @@ def show(session):
     keyboard = Gtk.EventControllerKey()
     keyboard.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
 
-    # Auto-repeat can continue across a reset or a change of keyboard focus.
-    # Keep the original physical binding until its key-up event.
-    physical = set()
-
     @guarded
     def pressed(event, value, code, state):
-        if code in physical:
+        focus = next((k for k, b in buttons.items() if b.has_focus()), None)
+        if bindings.press(code, Gdk.keyval_name(value) or "", focus):
+            highlight()
             return True
-        key = control.shortcuts.get((Gdk.keyval_name(value) or "").casefold())
-        if value in (Gdk.KEY_space, Gdk.KEY_Return, Gdk.KEY_KP_Enter):
-            key = next((k for k, b in buttons.items() if b.has_focus()), None)
-        if key is None:
-            return False
-        physical.add(code)
-        control.down(code, key)
-        highlight()
-        return True
+        return False
 
     @guarded
     def released(event, value, code, state):
-        physical.discard(code)
-        release(code)
+        bindings.release(code)
+        highlight()
 
     keyboard.connect("key-pressed", pressed)
     keyboard.connect("key-released", released)
@@ -215,7 +232,6 @@ def show(session):
     @guarded
     def focus_changed(*_):
         if not window.is_active():
-            physical.clear()
             control.release()
             highlight()
 
@@ -270,6 +286,10 @@ def show(session):
         control.pause()
         try:
             control.release()
+        except Exception as exc:
+            if not errors:
+                raise
+            errors[0].add_note(f"Key cleanup failed: {exc!r}")
         finally:
             window.destroy()
     if errors:

@@ -122,6 +122,50 @@ class Viewer(unittest.TestCase):
         c.reset()
         self.assertFalse(c.held)
 
+    def test_shortcuts_and_rearming(self):
+        from pi32v2_emu.viewer_gtk import Keyboard
+        self.session.keys = ((Key("next", "Next", "space"), Key("back", "Back", "Return")),)
+        c = Controller(self.session)
+        keyboard = Keyboard(c)
+        self.assertFalse(keyboard.press(8, "Tab", None))
+        for name, target in (("space", "next"), ("Return", "back")):
+            self.assertTrue(keyboard.press(1, name, None))
+            self.assertEqual(c.held, {target})
+            c.release()  # window loses focus
+            self.assertTrue(keyboard.press(1, name, "back"))
+            self.assertFalse(c.held)
+            keyboard.release(1)
+            self.assertTrue(keyboard.press(1, name, None))
+            self.assertEqual(c.held, {target})
+            c.reset()
+            self.assertTrue(keyboard.press(1, name, None))
+            self.assertFalse(c.held)
+            keyboard.release(1)
+            self.assertTrue(keyboard.press(1, name, "next"))
+            self.assertEqual(c.held, {"next"})
+            keyboard.release(1)
+
+    def test_release_after_adapter_failure(self):
+        c = self.c
+        c.resume(0)
+        c.down(1, "next")
+        c.down(2, "back")
+
+        def fail(key, down):
+            self.session.levels.append((key, down))
+            raise RuntimeError(key)
+
+        self.session.set_key = fail
+        self.session.result = Advance(0, 0, "fault")
+        with self.assertRaisesRegex(RuntimeError, "next") as caught:
+            c.tick(1)
+        self.assertIn("back", caught.exception.__notes__[0])
+        self.assertEqual(c.reason, "fault")
+        self.assertFalse(c.running or c.held)
+        c.release()
+        self.assertEqual(self.session.levels, [("next", True), ("back", True),
+                                               ("next", False), ("back", False)])
+
     def test_pacing(self):
         c = self.c
         c.resume(1)

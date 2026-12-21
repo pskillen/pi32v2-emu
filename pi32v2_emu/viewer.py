@@ -156,8 +156,19 @@ class Controller:
             self.session.set_key(key, False)
 
     def release(self):
+        first_error = None
         for source in tuple(self._sources):
-            self.up(source)
+            try:
+                self.up(source)
+            except Exception as exc:
+                if first_error is None:
+                    first_error = exc
+                else:
+                    first_error.add_note(f"Another key release failed: {exc!r}")
+        if first_error is not None:
+            self.pause()
+            self.reason = self.reason or "key release failed"
+            raise first_error
 
     def reset(self):
         self.running = False
