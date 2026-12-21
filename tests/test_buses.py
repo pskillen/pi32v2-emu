@@ -54,6 +54,31 @@ class Pins(unittest.TestCase):
             self.assertEqual(events, [(4, 0), (4, 1)] if local else
                              [(19, 0), (4, 0), (18, 0), (4, 1), (18, 1), (19, 1)])
 
+    def test_late_watcher_and_input_order(self):
+        gpio = JlGpio(ports=2, port_edges=True)
+        events = []
+
+        def first(level):
+            events.append(("first", level))
+            if level:
+                gpio.watch(17, lambda v: events.append(("late", v)))
+
+        gpio.watch(19, lambda v: events.append(("last", v)))
+        gpio.watch(16, first)
+        gpio.write(64, 4, 11)
+        self.assertEqual(events, [("first", 1), ("last", 1)])
+        gpio.write(64, 4, 0)
+        self.assertEqual(events[2:], [("first", 0), ("late", 0), ("last", 0)])
+        calls = []
+        gpio.write(8, 4, 0xffff)
+        for p in reversed(range(16)):
+            gpio.sources[p] = lambda p=p: calls.append(p) or p % 2
+        self.assertEqual(gpio.read(4, 4), 0xaaaa)
+        self.assertEqual(calls, list(range(16)))
+        self.assertRaises(ValueError, gpio.read, 132, 4)
+        self.assertRaises(ValueError, gpio.watch, 32, calls.append)
+        self.assertRaises(ValueError, gpio.level, True)
+
     def test_bad_config(self):
         g = JlGpio()
         for args in (dict(cols=(6,)), dict(rows=(64,)), dict(keys={"A": (0, -1)})):

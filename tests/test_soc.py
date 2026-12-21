@@ -71,6 +71,33 @@ class Registers(unittest.TestCase):
             if native:
                 self.assertEqual(m.dma_read(38, 2), b"\xdd\xcc")
 
+    def test_registration_order_and_gaps(self):
+        m = Machine()
+        m.map_rom(0, STORE + LOAD)
+        m.set_fallback(Plain())
+        hi = m.add_device(64, 4, Plain())
+        transfer(m, 32, 0x1234)  # fallback before late registration
+        self.assertEqual(transfer(m, 32), 0x1234)
+        m.map_ram(48, 4)
+        m.alias(16, 48)
+        self.assertRaises(ValueError, m.add_device, 40, 4, hi)
+        low = m.add_device(32, 4, Plain())
+        self.assertEqual(transfer(m, 32), 0)
+        transfer(m, 32, 0x5678)
+        self.assertEqual(low.read(0, 4), 0x5678)
+        transfer(m, 62, 0x11223344)
+        self.assertEqual(transfer(m, 62), 0x11223344)
+        self.assertFalse(hi.mem)
+        m.dma_write(16, b"test")
+        self.assertEqual(m.dma_read(48, 4), b"test")
+        for addr in (14, 46):
+            m.core.pc = 0
+            m.core.set_reg(0, addr)
+            self.assertEqual(m.step().reason, "fault")
+        self.assertEqual(m.dma_read(48, 4), b"test")
+        for addr, size in ((32, 0), (32, -1), (2**32, 1), (0, 2**32), (2**32 - 1, 2)):
+            self.assertRaises(ValueError, m.dma_read, addr, size)
+
     def test_multiple_plain_spans(self):
         m = Machine()
         m.map_rom(0, STORE + LOAD)
