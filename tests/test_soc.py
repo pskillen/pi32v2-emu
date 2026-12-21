@@ -363,6 +363,52 @@ class Reception(unittest.TestCase):
                 self.assertEqual(m.dma_read(0x600, len(burst)), burst)
             self.assertEqual(u.lost, 0)
 
+    def test_rdc_policy_is_boolean_and_keyword_only(self):
+        for invalid in (0, 1, None, "false"):
+            with self.assertRaises(ValueError):
+                soc.JlUartRx(latch_count_on_rdc=invalid)
+        with self.assertRaises(TypeError):
+            soc.JlUartRx(5, 48_000_000, False)
+
+    def test_rdc_policy_dma_and_state_identity(self):
+        def receiver(latch):
+            machine = Machine()
+            machine.map_rom(0, enc("idle"))
+            machine.map_ram(0x400, 0x400)
+            uart = machine.add_device(0x1000, 48, soc.JlUartRx(latch_count_on_rdc=latch))
+            for off, value in ((0, 0x29), (8, 1249), (0x1c, 0x400), (0x24, 544)):
+                uart.write(off, 4, value)
+            return machine, uart
+
+        for latch in (True, False):
+            with self.subTest(latch=latch):
+                m, u = receiver(latch)
+                data = b"abcd" * 136
+                u.receive(data, 9600)
+                token = m.export_state()
+                other, _ = receiver(not latch)
+                with self.assertRaisesRegex(ValueError, "incompatible machine state"):
+                    other.import_state(token)
+                for _ in range(2):
+                    m.import_state(token)
+                    self.assertEqual(m.run(8).reason, "idle")
+                    self.assertEqual(m.dma_read(0x400, 544), data)
+                    self.assertEqual((u.wp, u.read(0, 4)), (544, 0x4029))
+                    u.write(0, 4, 0xA9)
+                    self.assertEqual((u.wp, u.read(0, 4)), (0, 0x4029))
+                    u.write(0, 4, 0x1029)
+                    u.write(0x1c, 4, 0x400)
+                    self.assertEqual((u.read(0x28, 4), u.read(0, 4)), (544, 0x29))
+                    u.write(0, 4, 0xA9)
+                    self.assertEqual(u.read(0x28, 4), 0 if latch else 544)
+                    self.assertEqual((u.wp, u.read(0, 4)), (0, 0x29))
+                    u.receive(b"xy", 9600)
+                    self.assertEqual(m.run(8).reason, "idle")
+                    self.assertEqual(m.dma_read(0x400, 2), b"xy")
+                    self.assertEqual((u.wp, u.read(0, 4)), (2, 0x829))
+                    u.write(0, 4, 0x4A9)
+                    self.assertEqual((u.wp, u.read(0x28, 4), u.read(0, 4), u.lost), (0, 2, 0x29, 0))
+
     def test_queue_order_rate_and_rearm(self):
         m, u = rig()
         m.core.pc = 2

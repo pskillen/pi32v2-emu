@@ -524,8 +524,11 @@ class JlUartRx(JlUart):
     MAX_BYTES = 1 << 20
     MAX_GROUPS = 4096
 
-    def __init__(self, irq=None, clock=48_000_000):
+    def __init__(self, irq=None, clock=48_000_000, *, latch_count_on_rdc=True):
         super().__init__(irq)
+        if type(latch_count_on_rdc) is not bool:
+            raise ValueError("expected a boolean RDC count policy")
+        self.latch_count_on_rdc = latch_count_on_rdc
         if type(clock) is not int or not 0 < clock < 2**32:
             raise ValueError("expected positive 32-bit clock")
         self.clock = clock
@@ -534,7 +537,7 @@ class JlUartRx(JlUart):
         self.on_send = None
 
     def config(self):
-        return super().config(), self.clock, self.MAX_BYTES, self.MAX_GROUPS
+        return super().config(), self.clock, self.MAX_BYTES, self.MAX_GROUPS, self.latch_count_on_rdc
 
     def baud(self):
         div = (self.regs.get(8, 0) + 1) * 4 + ((self.regs.get(4, 0) >> 4) & 3)
@@ -580,8 +583,10 @@ class JlUartRx(JlUart):
 
     def write(self, off, size, value):
         reg = off & ~3
-        if reg == 0 and value & 0x80:  # RDC latches even an empty DMA interval.
-            self.regs[0x28] = self.wp
+        if reg == 0 and value & 0x80:
+            # Earlier models reset the pointer but kept the last DMA count.
+            if self.latch_count_on_rdc:
+                self.regs[0x28] = self.wp
             self.wp = 0
         elif reg == 0x1c:
             self.wp = 0
