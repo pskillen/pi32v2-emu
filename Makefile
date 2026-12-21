@@ -37,3 +37,7 @@ check-compiled:
 .PHONY: demo-trace
 demo-trace:
 	$(PYTHON) -I examples/trace.py
+
+.PHONY: viewer
+viewer:
+	$(PYTHON) -m pi32v2_emu.viewer_mini

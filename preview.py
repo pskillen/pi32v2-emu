@@ -25,6 +25,7 @@ examples/sum.ld
 examples/cpu.py
 examples/machine.py
 examples/mini.py
+examples/panel.py
 examples/routine.py
 examples/trace.py
 pi32v2_emu/CC0-1.0.txt
@@ -43,6 +44,9 @@ pi32v2_emu/machine.py
 pi32v2_emu/mini.py
 pi32v2_emu/pi32v2.toml
 pi32v2_emu/routine.py
+pi32v2_emu/viewer.py
+pi32v2_emu/viewer_gtk.py
+pi32v2_emu/viewer_mini.py
 pyproject.toml
 tests/run.py
 tests/test_buses.py
@@ -53,6 +57,7 @@ tests/test_machine.py
 tests/test_mini.py
 tests/test_routine.py
 tests/test_soc.py
+tests/test_viewer.py
 preview.py
 """.split()
 PYTHON = [sys.executable, "-I"]
@@ -181,6 +186,9 @@ def exercise(tmp, root):
                     "runpy.run_path(sys.argv.pop(1), run_name='__main__')",
                     target, root / f"examples/{name}.py", "--installed")
         run(*PYTHON, "-c", IDENTITY, tree, cache)
+        run(*PYTHON, "-c", "import runpy,sys; sys.path.insert(0,sys.argv.pop(1)); "
+            "runpy.run_module('pi32v2_emu.viewer_mini', run_name='__main__'); "
+            "sys.exit('unexpected GTK import' if 'gi' in sys.modules else 0)", tree, "--check")
         generated, = cache.glob("*/pi32v2_gen.c")
         digest = hashlib.sha256(generated.read_bytes()).hexdigest()
         print("generated", digest)

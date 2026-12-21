@@ -17,6 +17,34 @@ make demo-machine
 
 For use outside this checkout, run `python3 -m pip install .` in a virtual environment. For an offline install with setuptools (65+) and wheel already available, add `--no-build-isolation --no-index`. The package ships source. The first Core construction builds a shared library in `~/.cache/pi32v2_emu`. Set `PI32V2_EMU_BUILD` before import to choose another trusted, writable cache. The build key covers sources, compiler version, CC, CFLAGS, Python version and architecture. Use a fresh cache after system library changes.
 
+## Open the interactive Mini
+
+Run `make viewer` in this checkout or `python3 -m pi32v2_emu.viewer_mini`
+after installation. The desktop window needs a graphical session and a
+Python interpreter with GTK 4 and GdkPixbuf introspection, PyGObject and
+Cairo integration. On Ubuntu these are provided by `gir1.2-gtk-4.0`,
+`gir1.2-gdkpixbuf-2.0`, `python3-gi` and `python3-gi-cairo`. A virtual
+environment may lack access to system bindings. No GUI libraries are needed
+for the emulator or `python3 -m pi32v2_emu.viewer_mini --check`.
+
+Hold the Up arrow or the **Up** button. The guest turns its blue square
+green on the next scan. The other buttons demonstrate key levels. Tab to a
+key and hold Space to operate it without a mouse. Losing window focus
+releases all keys. After focus loss or reset, held keyboard shortcuts stay
+disarmed until the window sees a key-up. If you let go elsewhere, press and
+release the indicated key once to rearm it. Space and Return operate the
+focused keypad button first, then fall back to any assigned shortcut.
+
+Pause freezes execution but still accepts key changes.
+Step requests one instruction. Reset releases keys and leaves the display
+blank and paused until you run the guest again. The demo runs one scan per
+tick without a real-time target.
+
+Try `python3 -I examples/panel.py` for a different [session](#viewer-sessions)
+with a 96×40 display. Hold the arrows on the picture or the keyboard to
+move the bar at a target of 60 positions per second. The viewer reads
+local in-memory pixels and sends key levels only to the session.
+
 ## Test a routine
 
 [The routine demo](examples/routine.py) builds a tiny program using the bundled encoder. It adds two words, writes the result through a pointer in r2 and returns it in r0. Run `make demo-routine` to see both calls and two expected errors.
@@ -464,3 +492,27 @@ The check validates exact archive bytes, member types, paths and contents before
 Use unittest in tests, following [test_routine.py](tests/test_routine.py). Encode an original short guest, set an explicit execution budget and check both the return value and observable side effects. Include a failing input and check its precise stop reason. For example, the routine demo checks overflow in memory and times out a self-loop. Add each new module to the required list in tests/run.py and its path to FILES in preview.py. Run make check before committing and make check-dist afterward. Skips fail the suite.
 
 Contribute original project code under GPL-3.0-only. Include a small reproducible test with bug reports and fixes. Keep tests and examples source-only. Use invented input bytes and synthetic device state. Keep dumps, firmware, keys, personal data, proprietary tools and generated artefacts out of the tree. See [NOTICE.md](NOTICE.md) for GPLv3 project provenance and the pinned CC0 instruction table.
+
+## Viewer sessions
+
+`pi32v2_emu.viewer.Session` describes a trusted local adapter. Supply a name,
+rows of labelled keys with optional GTK shortcuts, and a fixed-size RGB888
+`Frame` of packed, immutable bytes. Convert panel orientation and colours
+inside the adapter. An optional `Skin` pairs an RGB image with an LCD aperture
+and non-overlapping key rectangles. Edges run from 0 to 1 relative to the
+image. Left and top edges are inclusive.
+
+Keep all calls on one thread. `set_key` changes one level. `reset` returns
+to the initial released state. `advance(max_steps, max_counts)` must respect
+both limits and return an `Advance` with elapsed steps, elapsed model counts
+(including idle time) and a reason. Use `budget` or `time` to continue.
+Other reasons and zero progress stop until reset. Choose a small `quantum`
+that bounds callback work. With a positive `rate` in counts per second,
+the controller paces against monotonic time and drops excess host delay.
+With `rate=None` each tick requests one full quantum.
+
+Use `python3 -m pi32v2_emu.viewer_mini --check` for a finite headless replay.
+The looping sample shares its guest with `make demo-mini`. It scans the
+Exit/Down/Up/Menu row once per iteration and selects a green tile while UP
+is held, blue otherwise. The guest writes a 64×64 square via SPI DMA.
+The one-shot demo still ends with IDLE.
