@@ -19,6 +19,9 @@ LICENSE
 Makefile
 NOTICE.md
 README.md
+examples/compiled.py
+examples/sum.c
+examples/sum.ld
 examples/cpu.py
 examples/machine.py
 examples/mini.py
@@ -41,6 +44,7 @@ pi32v2_emu/routine.py
 pyproject.toml
 tests/run.py
 tests/test_buses.py
+tests/test_compiled.py
 tests/test_core.py
 tests/test_generation.py
 tests/test_machine.py

@@ -34,6 +34,32 @@ To check the failure path, change `add.rrr` to `sub.rrr` in a scratch copy of th
 sum(5, 7) expected=12 actual=4294967294 mem[0x2000]=4294967294 pc=0x4000 steps=3
 ```
 
+### Compile and link the example
+
+With a trusted pi32v2 LLVM installation, run this optional check from the source tree.
+
+```sh
+make check-compiled PI32V2_LLVM=/absolute/path/to/bin
+```
+
+Tested with [pi32v2-llvm 23.1.5-5](https://github.com/jvitkauskas/pi32v2-llvm/releases/tag/pi32v2-23.1.5-5)
+for Linux x64 (archive SHA-256 `a20e257b840eb6b212761bfa93a7f3804502940d0035d62790da3d42fefa31e3`).
+Supply clang, ld.lld, llvm-readobj, llvm-objcopy and llvm-objdump from that toolchain.
+The target downloads nothing and fails if tools are missing. Ordinary tests and CI use synthetic
+inputs to check the driver and require only the usual host build tools.
+
+[The driver](examples/compiled.py) compiles [sum.c](examples/sum.c) for r3 at -Oz and links
+with [sum.ld](examples/sum.ld) in two fresh directories. It checks the ELF entry, functions,
+section layout and link map, extracts the flat image and compares bytes and symbols across builds.
+The checks assume this specific linker layout and LLVM output format. Inspect the printed
+disassembly for a call to sum followed by an increment and a return. The tested build puts
+sum at 0x1000 and increment_sum at 0x1006.
+
+For 5 and 7, both routines store 12 through r2. The caller returns 13. The check restores
+a snapshot for each case, tests wraparound, checks neighboring memory and SP, breaks inside
+the nested call and exercises a one-step timeout. Expect “12 calls passed”. In a scratch
+copy, change the caller's increment to 2 and rerun to see the return-value check fail.
+
 ### Use your build
 
 Export a contiguous flat image from your linked program. Use the runtime address of its first byte as `base`. Copy absolute routine addresses from the link map, keeping only functions in that image. For example, a function at byte offset 0x20 from base 0x1000 goes at 0x1020. Supply a name-to-integer mapping or use `parse_symbols` with one ASCII identifier and one 0x-prefixed address per line. Blank lines and # comments are allowed. Duplicate names in text fail. Entry and targets must be even and in the image. Check instruction boundaries yourself.
@@ -386,7 +412,7 @@ See [the bus tests](tests/test_buses.py) for partial transaction replay.
 
 ## Reproduce the source preview
 
-This developer preview has a provisional API. CI checks Python 3.11 through 3.14 on Linux with GCC. Independent compiler comparisons remain open. Test your own programs before relying on instruction coverage or device behaviour. The demonstrations check synthetic instruction streams and inferred device behaviour. They cannot establish physical timing, display or radio accuracy.
+This developer preview has a provisional API. CI checks Python 3.11 through 3.14 on Linux with GCC. The optional compiled example covers two small integer functions. Test your own programs before relying on instruction coverage or device behaviour. The demonstrations check synthetic instruction streams and inferred device behaviour. They cannot establish physical timing, display or radio accuracy.
 
 Use a trusted, stationary checkout at the repository root with the offline install prerequisites above, pip and a writable, executable /tmp. Have cc on PATH. After provisioning, these commands need no network.
 
