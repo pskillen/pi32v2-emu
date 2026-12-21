@@ -1,4 +1,5 @@
 """Synchronous GPIO, SPI and in-memory slaves."""
+from bisect import insort
 from contextlib import contextmanager
 
 from .machine import Device, _component
@@ -26,6 +27,7 @@ class JlGpio(Device):
         self.inputs = {}
         self.events = []
         self.watchers = {}
+        self._port_pins = [[] for _ in self.regs]
         self.roles = []
         self.parts = []                  # pin-driven models (keypad, RF chip) whose state snapshots carry
         self.sources = {}                # input pin -> fn() giving its level now, or None (keypad matrix)
@@ -50,11 +52,17 @@ class JlGpio(Device):
             if entry in self.roles:
                 raise ValueError("duplicate GPIO role on this pin")
             self.roles.append(entry)
-        self.watchers.setdefault(pin, []).append(fn)
+        if pin not in self.watchers:
+            insort(self._port_pins[pin >> 4], pin)
+            self.watchers[pin] = []
+        self.watchers[pin].append(fn)
 
     def level(self, pin):
         if type(pin) is not int or not 0 <= pin < 16 * len(self.regs):
             raise ValueError("invalid GPIO pin")
+        return self._level(pin)
+
+    def _level(self, pin):
         r = self.regs[pin >> 4]
         bit = 1 << (pin & 15)
         if not r[self.DIR >> 2] & bit:
@@ -72,11 +80,22 @@ class JlGpio(Device):
     def read(self, off, size):
         port, reg = off // 0x40, (off % 0x40) & ~3
         if reg == self.IN:
-            return sum(self.level(16 * port + b) << b for b in range(16))
+            # Check the port once for this contiguous set of pins.
+            if not 0 <= port < len(self.regs):
+                raise ValueError("invalid GPIO pin")
+            sample = self._level if type(self) is JlGpio else self.level
+            return sum(sample(16 * port + b) << b for b in range(16))
         return self.regs[port][reg >> 2]
 
     def write(self, off, size, value):
         port, reg = off // 0x40, (off % 0x40) & ~3
+        if self.port_edges and type(self) is JlGpio and 0 <= port < len(self.regs):
+            # Registration validated these pins. Keep the before sample
+            # independent of callbacks that register further observers.
+            before = [(p, self._level(p)) for p in self._port_pins[port]]
+            self.regs[port][reg >> 2] = value & 0xFFFF
+            self._notify(before, self._level)
+            return
         with self.changes(port):
             self.regs[port][reg >> 2] = value & 0xFFFF
 
@@ -91,11 +110,14 @@ class JlGpio(Device):
             pins = () if port is None else (p for p in range(port * 16, port * 16 + 16) if p in self.watchers)
         before = [(p, self.level(p)) for p in pins]
         yield
+        self._notify(before, self.level)
+
+    def _notify(self, before, sample):
         # The latch has changed for every pin. Complete all accepted
         # edges before reporting the first error to the caller.
         failure = None
         for p, was in before:
-            new = self.level(p)
+            new = sample(p)
             if new != was:
                 for fn in tuple(self.watchers[p]):
                     try:

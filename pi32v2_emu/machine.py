@@ -1,4 +1,5 @@
 """Deterministic single-core machines for trusted guests and devices."""
+from bisect import bisect_right, insort
 from copy import deepcopy
 from dataclasses import dataclass
 from functools import cache, wraps
@@ -149,6 +150,7 @@ class Machine:
         self.core = Core()
         self.core.set_mmio(self._access)
         self._regions = {}
+        self._starts = []
         self._devices = []
         self._fallback = None
         self._plain = set()
@@ -168,10 +170,16 @@ class Machine:
                            for start, (end, _, _) in self._regions.items()):
             raise ValueError("empty or overlapping region")
 
+    def _register(self, base, size, writable, device=None):
+        # Keep registration order for state and edge handling. Only index
+        # after both region validation and the underlying attachment succeed.
+        self._regions[base] = base + size, writable, device
+        insort(self._starts, base)
+
     def _map(self, base, size, writable):
         self._check(base, size)
         self.core.map(base, size, writable)
-        self._regions[base] = base + size, writable, None
+        self._register(base, size, writable)
 
     def map_ram(self, base, size):
         self._map(base, size, True)
@@ -190,21 +198,24 @@ class Machine:
         size = end - target
         self._check(base, size)
         self.core.alias(base, target)
-        self._regions[base] = base + size, writable, None
+        self._register(base, size, writable)
 
     def add_device(self, base, size, device):
         self._check(base, size)
         if not isinstance(device, Device) or device.h is not None:
             raise ValueError("expected an unattached Device")
         device.attach(self, base)
-        self._regions[base] = base + size, False, device
+        self._register(base, size, False, device)
         self._devices.append(device)
         return device
 
     def _find(self, addr, size):
         _range(addr, size)
-        for base, (end, writable, dev) in self._regions.items():
-            if size and base <= addr and addr + size <= end:
+        i = bisect_right(self._starts, addr)
+        if i and size:
+            base = self._starts[i - 1]
+            end, writable, dev = self._regions[base]
+            if addr + size <= end:
                 return addr - base, writable, dev
         raise ValueError(f"unmapped or crossing access {addr:#x}+{size}")
 
@@ -223,7 +234,7 @@ class Machine:
         if type(self._fallback) is not Plain or any(base <= a < base + size for a in self._fallback.mem):
             raise ValueError("expected an unused Plain fallback range")
         self.core._map_data(base, size)
-        self._regions[base] = base + size, True, None
+        self._register(base, size, True)
         self._plain.add(base)
 
     def _access(self, addr, size, write, value):
@@ -231,30 +242,48 @@ class Machine:
             off, _, dev = self._find(addr, size)
         else:
             _range(addr, size)
+            # A non-crossing transfer has at most one owner. Intersect
+            # every span only at an edge or for a native Plain transfer.
             off, dev = addr, self._fallback
-            spans = []
-            for base, (end, _, mapped) in self._regions.items():
-                if mapped is None and base < addr + size and addr < end:
-                    if base not in self._plain:
-                        return False  # never shadow RAM, ROM or aliases
-                    spans.append((max(base, addr), min(end, addr + size)))
-                elif base <= addr < end:
+            i = bisect_right(self._starts, addr)
+            if i:
+                base = self._starts[i - 1]
+                end, _, mapped = self._regions[base]
+                if addr < end:
+                    if mapped is None or addr + size > end:
+                        return self._edge(addr, size, write, value)
                     off, dev = addr - base, mapped
-            if spans and dev is self._fallback:
-                # The core handles full native words. Split only fallback
-                # transfers across an edge. Keep a single owner per byte.
-                if write:
-                    for i in range(size):
-                        a = addr + i
-                        if not any(lo <= a < hi for lo, hi in spans):
-                            dev.write(a, 1, value >> (8 * i))
-                    for lo, hi in spans:
-                        self.core.poke(lo, value.to_bytes(8, "little")[lo - addr:hi - addr])
-                    return
-                data = bytearray(dev.read(addr, size).to_bytes(size, "little"))
+            if i < len(self._starts) and addr + size > self._starts[i]:
+                return self._edge(addr, size, write, value)
+        if dev is None:
+            return False
+        return dev.write(off, size, value) if write else dev.read(off, size)
+
+    def _edge(self, addr, size, write, value):
+        off, dev = addr, self._fallback
+        spans = []
+        for base, (end, _, mapped) in self._regions.items():
+            if mapped is None and base < addr + size and addr < end:
+                if base not in self._plain:
+                    return False  # never shadow RAM, ROM or aliases
+                spans.append((max(base, addr), min(end, addr + size)))
+            elif base <= addr < end:
+                off, dev = addr - base, mapped
+        if spans and dev is self._fallback:
+            # The core handles full native words. Split only fallback
+            # transfers across an edge. Keep a single owner per byte.
+            if write:
+                for i in range(size):
+                    a = addr + i
+                    if not any(lo <= a < hi for lo, hi in spans):
+                        dev.write(a, 1, value >> (8 * i))
                 for lo, hi in spans:
-                    data[lo - addr:hi - addr] = self.core.peek(lo, hi - lo)
-                return int.from_bytes(data, "little")
+                    self.core.poke(lo, value.to_bytes(8, "little")[lo - addr:hi - addr])
+                return
+            data = bytearray(dev.read(addr, size).to_bytes(size, "little"))
+            for lo, hi in spans:
+                data[lo - addr:hi - addr] = self.core.peek(lo, hi - lo)
+            return int.from_bytes(data, "little")
         if dev is None:
             return False
         return dev.write(off, size, value) if write else dev.read(off, size)

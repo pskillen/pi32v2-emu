@@ -82,6 +82,8 @@ def _register(name):
 
 
 def _range(addr, size=1):
+    if type(addr) is int and type(size) is int and 0 <= addr < 2**32 and 0 <= size < 2**32 and addr + size <= 2**32:
+        return
     _unsigned(addr, 32)
     _unsigned(size, 32)
     if addr + size > 2**32:
