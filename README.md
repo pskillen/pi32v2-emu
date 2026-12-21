@@ -342,8 +342,13 @@ Mini keeps the defaults described above.
   changes from other ports and key presses. With `JlGpio(port_edges=True)`, a register
   write checks only its port in ascending pin order. Callbacks on each pin run in
   registration order. Input reads always sample current levels. `watch(pin, fn, role="select")`
-  includes that pin and role in the ordered state compatibility check. Leave the role
-  out for a local observer.
+  includes that pin and role in the ordered state compatibility check. Use a
+  unique role per handler on the pin. Built-in RF clock and select handlers and
+  Mini chip selects participate automatically. Leave the role out for passive
+  observers. In global mode the first registration establishes pin order, so add
+  passive observers after wiring to keep stateful pins in the same order.
+  If a callback raises, GPIO completes the remaining notifications for the
+  accepted write before propagating the first error.
 * `Keypad(gpio, rows=(4, None), cols=(18,), keys={"X": (0, 0), "Y": (1, 0)})`
   connects X via pin 4 and Y directly to ground. Use `down(key)`, `up(key)` or
   `up()` to release all keys. Rows and columns must use distinct pins.
@@ -368,7 +373,8 @@ Mini keeps the defaults described above.
   In this mode 01/31/35/50/B9 hex are recognized no-ops. Supply
   `on_write=report, guard_id="ranges-v1"` for a required local callback. It gets
   `(opcode, start, exclusive_end)` after recording the range and before clearing
-  WEL. It cannot veto the write. Wrapping programs report the whole page.
+  WEL. It cannot veto the write. The command closes and the chip deselects
+  even if the callback raises. Wrapping programs report the whole page.
   Assigning `nor.on_write` separately remains available for optional logging.
 
 Policy IDs are nonempty strings identifying behavior and fixed configuration.

@@ -333,3 +333,168 @@ class Replay(unittest.TestCase):
                 before = target.export_state()
                 self.assertRaises(ValueError, target.import_state, state)
                 self.assertEqual(target.export_state(), before)
+
+
+STORE = enc("st.w", b=0, d=1, n=0)
+
+
+def wiring(drive_first, passive=None, local=True):
+    m = Machine()
+    m.map_rom(0, STORE)
+    g = m.add_device(256, 256, JlGpio(port_edges=local))
+    g.write(128, 4, 2)
+
+    def drive(_):
+        g.write(128, 4, 1)
+
+    if passive is not None:
+        g.watch(10, passive.append)
+    if drive_first:
+        g.watch(10, drive, role="drive-data")
+    rf = RfChip(g)
+    if not drive_first:
+        g.watch(10, drive, role="drive-data")
+    g.write(128, 4, 0)
+    m.core.set_reg(0, 256)
+    m.core.set_reg(1, 1024)
+    return m, rf
+
+
+def storage(guard, *, local=True, streaming=True):
+    m = Machine()
+    m.map_rom(0, STORE * 2)
+    g = m.add_device(256, 256, JlGpio(port_edges=local))
+    g.write(0, 4, 8)
+    n = SpiNor(memory(), 1, streaming=streaming, on_write=guard, guard_id="guard")
+    g.watch(3, n.cs, role="select")
+    s = m.add_device(512, 32, JlSpi([n]))
+    m.core.set_reg(0, 256)
+    m.core.set_reg(1, 8)
+    return m, g, n, s
+
+
+class CallbackOrder(unittest.TestCase):
+    def test_rf_interleaving(self):
+        for local in (True, False):
+            source, rf = wiring(True, local=local)
+            state = source.export_state()
+            other, wrong = wiring(False, local=local)
+            other.core.set_reg(1, 99)
+            before = other.export_state()
+            self.assertRaises(ValueError, other.import_state, state)
+            self.assertEqual(other.export_state(), before)
+            self.assertFalse(wrong.bits)
+            events = []
+            dst, chip = wiring(True, events, local)
+            dst.import_state(state)
+            self.assertEqual(events, [])
+            for m, part in ((source, rf), (dst, chip)):
+                self.assertEqual(m.run_batches(1).steps, 1)
+                self.assertEqual(part.bits, [1])
+            self.assertEqual(events, [1])
+            self.assertEqual(source.export_state(), dst.export_state())
+
+    def test_passive_pin_order(self):
+        # An earlier passive registration can move the clock ahead of CS
+        # in global mode. In port mode it cannot affect dispatch order.
+        for local in (False, True):
+            source, _ = wiring(False, local=local)
+            target, _ = wiring(False, [], local)
+            state = source.export_state()
+            if local:
+                target.import_state(state)
+            else:
+                self.assertRaises(ValueError, target.import_state, state)
+
+    def test_required_roles(self):
+        g = JlGpio()
+        RfChip(g)
+        RfChip(g)
+        self.assertEqual(len(set(g.roles)), 4)
+        g.watch(3, print, role="select")
+        before = g.config()
+        for invalid in ("", 2, "select"):
+            self.assertRaises(ValueError, g.watch, 3, print, role=invalid)
+        self.assertEqual(g.config(), before)
+
+    def test_guard_reentry(self):
+        for local in (True, False):
+            for streaming in (True, False):
+                reports = []
+
+                def guard(*args):
+                    reports.append((args, n.writes[-1], n.wel, n.selected, n.data[0]))
+                    m.run_batches(1)
+
+                m, g, n, s = storage(guard, local=local, streaming=streaming)
+                g.write(0, 4, 0)
+                s.write(8, 4, 6)
+                g.write(0, 4, 8)
+                g.write(0, 4, 0)
+                for b in (2, 0, 0, 0, 85):
+                    s.write(8, 4, b)
+                result = m.run_batches(1)
+                self.assertEqual((result.reason, result.steps), ("fault", 0))
+                self.assertIsInstance(m.core.mmio_error, ValueError)
+                self.assertEqual(reports, [((2, 0, 1), (2, 0, 1), 1, True, 85)])
+                self.assertEqual((g.level(3), n.selected, n.wel, n.cmd), (1, False, 0, []))
+                self.assertEqual(n.log, [(6, None, 1), (2, 0, 5)])
+                saved = m.export_state()
+                clone = storage(guard, local=local, streaming=streaming)
+                clone[0].import_state(saved)
+                self.assertEqual(clone[0].export_state(), saved)
+                for target, _, flash, bus in ((m, g, n, s), clone):
+                    bus.write(8, 4, 51)
+                    self.assertEqual((bus.buf, flash.data[:2], flash.cmd), (255, b"\x55\xff", []))
+                    self.assertEqual(target.run_batches(1).steps, 1)
+                self.assertEqual(len(reports), 1)
+                self.assertEqual(m.export_state(), clone[0].export_state())
+
+    def test_simultaneous_release(self):
+        for local in (True, False):
+            for op in (2, 0x20, 0xC7):
+                g = JlGpio(port_edges=local)
+                g.write(0, 4, 3)
+                events, chips = [], {}
+                errors = [RuntimeError("zero"), ValueError("one")]
+                for pin in (1, 0):
+                    def guard(*args, index=pin):
+                        events.append((index, args, chips[index].wel, chips[index].data[0]))
+                        raise errors[index]
+
+                    n = chips[pin] = SpiNor(memory(), 1, streaming=True, on_write=guard, guard_id="reject")
+                    g.watch(pin, n.cs, role="select")
+                    g.watch(pin, lambda level, index=pin: events.append((index, level)))
+                    command(n, 6)
+                    n.data[0] = 0xF0
+                g.write(0, 4, 0)
+                events.clear()
+                for n in chips.values():
+                    for b in (op, 0, 0, 0, 85):
+                        n.xfer(b)
+                order = (0, 1) if local else (1, 0)
+                with self.assertRaises(Exception) as failure:
+                    g.write(0, 4, 3)
+                self.assertIs(failure.exception, errors[order[0]])
+                end = {2: 1, 32: 4096, 199: 65536}[op]
+                expected = []
+                for pin in order:
+                    n = chips[pin]
+                    expected.extend([(pin, (op, 0, end), 1, 80 if op == 2 else 255), (pin, 1)])
+                    self.assertEqual((g.level(pin), n.selected, n.wel, n.cmd), (1, False, 0, []))
+                    self.assertEqual(n.writes, [(op, 0, end)])
+                self.assertEqual(events, expected)
+
+    def test_guard_stop(self):
+        m, g, n, s = storage(lambda *args: m.core.request_stop())
+        command(n, 6)
+        g.write(0, 4, 0)
+        for b in (2, 0, 0, 0, 99):
+            s.write(8, 4, b)
+        result = m.run_batches(2)
+        self.assertEqual((result.reason, result.steps), ("fault", 0))
+        self.assertIn("stop requested by the memory callback", m.core.error)
+        self.assertIsNone(m.core.mmio_error)
+        self.assertEqual((n.selected, n.wel, n.cmd, n.data[0]), (False, 0, [], 99))
+        self.assertEqual(m.run_batches(1).reason, "stop")
+        self.assertEqual(m.run_batches(1).steps, 1)

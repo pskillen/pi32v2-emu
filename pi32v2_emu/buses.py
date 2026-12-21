@@ -32,14 +32,24 @@ class JlGpio(Device):
 
     def config(self):
         parts = tuple(_component(p) if hasattr(p, "config") else type(p) for p in self.parts)
-        return len(self.regs), getattr(self.events, "maxlen", None), parts, self.port_edges, tuple(self.roles)
+        # In global mode even a passive observer can establish a pin's
+        # position before the first stateful handler is registered there.
+        required = {pin for pin, _ in self.roles}
+        order = () if self.port_edges else tuple(p for p in self.watchers if p in required)
+        return len(self.regs), getattr(self.events, "maxlen", None), parts, self.port_edges, tuple(self.roles), order
 
     def watch(self, pin, fn, *, role=None):
         if not callable(fn):
             raise ValueError("expected callable")
+        self._watch(pin, fn, None if role is None else _policy_id(fn, role))
+
+    def _watch(self, pin, fn, role):
         self.level(pin)
         if role is not None:
-            self.roles.append((pin, _policy_id(fn, role)))
+            entry = pin, role
+            if entry in self.roles:
+                raise ValueError("duplicate GPIO role on this pin")
+            self.roles.append(entry)
         self.watchers.setdefault(pin, []).append(fn)
 
     def level(self, pin):
@@ -81,11 +91,20 @@ class JlGpio(Device):
             pins = () if port is None else (p for p in range(port * 16, port * 16 + 16) if p in self.watchers)
         before = [(p, self.level(p)) for p in pins]
         yield
+        # The latch has changed for every pin. Complete all accepted
+        # edges before reporting the first error to the caller.
+        failure = None
         for p, was in before:
             new = self.level(p)
             if new != was:
                 for fn in tuple(self.watchers[p]):
-                    fn(new)
+                    try:
+                        fn(new)
+                    except BaseException as exc:
+                        if failure is None:
+                            failure = exc
+        if failure is not None:
+            raise failure
 
     def save(self):
         return [list(r) for r in self.regs], dict(self.inputs), [p.save() for p in self.parts], list(self.events)
@@ -204,11 +223,16 @@ class SpiNor:
     def cs(self, level):
         """Chip-select level (active low)."""
         sel = not level
-        if self.selected and not sel:
-            self._end()
-        if sel and not self.selected:
+        if sel == self.selected:
+            return
+        if sel:
             self.cmd = []
-        self.selected = sel
+            self.selected = True
+        else:
+            try:
+                self._end()
+            finally:
+                self.selected = False
 
     def config(self):
         guard = _policy_id(self.on_write, self.guard_id) if self.guard_id is not None else None
@@ -254,6 +278,7 @@ class SpiNor:
         if not c:
             return
         op = c[0]
+        written = None
         if op == 0x06:
             self.wel = 1
         elif op == 0x04:
@@ -262,12 +287,10 @@ class SpiNor:
             size = {0x81: 0x100, 0x20: 0x1000, 0x52: 0x8000, 0xD8: 0x10000}[op]
             a = self._addr() & ~(size - 1)
             self.data[a:a + size] = b"\xFF" * size
-            self._wrote(op, a, a + size)
-            self.wel = 0
+            written = op, a, a + size
         elif op in (0x60, 0xC7) and self.wel:
             self.data[:] = b"\xFF" * len(self.data)
-            self._wrote(op, 0, len(self.data))
-            self.wel = 0
+            written = op, 0, len(self.data)
         elif op == 0x02:
             if len(c) > 4 and self.wel:
                 a, n = self._addr(), len(c) - 4
@@ -276,17 +299,21 @@ class SpiNor:
                         self._program(a, i, byte)
                 if (a & 0xFF) + n > 0x100:
                     a, n = a & ~0xFF, 0x100
-                self._wrote(op, a, a + n)
-            self.wel = 0
-        self.log.append((op, self._addr() if len(c) >= 4 else None, len(c)))
-        if len(self.log) > 1000:
-            del self.log[:500]
-        self.cmd = []
-
-    def _wrote(self, op, start, end):
-        self.writes.append((op, start, end))
-        if self.on_write is not None:
-            self.on_write(op, start, end)
+                written = op, a, a + n
+        # A post-write observer sees the accepted bytes and the old
+        # latch. It cannot cancel the write or keep the transaction open.
+        try:
+            if written is not None:
+                self.writes.append(written)
+                if self.on_write is not None:
+                    self.on_write(*written)
+        finally:
+            if written is not None or op == 0x02:
+                self.wel = 0
+            self.log.append((op, self._addr() if len(c) >= 4 else None, len(c)))
+            if len(self.log) > 1000:
+                del self.log[:500]
+            self.cmd = []
 
     def save(self):
         return bytes(self.data), self.selected, list(self.cmd), self.wel, list(self.writes), self.log[:], self.unknown.copy()

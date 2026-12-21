@@ -98,9 +98,12 @@ class RfChip:
         self.selected = False
         self.bits = []
         self.out = None
-        gpio.parts.append(self)                          # saved and restored with the GPIO block
-        gpio.watch(PIN_CS, self.cs)
-        gpio.watch(PIN_CLK, self.clk)
+        # Part indices are stable across instances. Tuple roles cannot
+        # collide with the strings supplied by callers of watch().
+        index = len(gpio.parts)
+        gpio.parts.append(self)
+        gpio._watch(PIN_CS, self.cs, (index, "cs"))
+        gpio._watch(PIN_CLK, self.clk, (index, "clk"))
 
     def value(self, reg):
         if reg == REG_RSSI:
@@ -178,9 +181,9 @@ class Mini(AC695N):
         self.p33.watch(PORT_R, lambda v: self.lcd.dc(v & 2))
         self.spi0 = self.add_device(SPI0, 32, JlSpi([self.int_flash]))
         self.spi1 = self.add_device(SPI1, 32, JlSpi([self.ext_flash, self.lcd]))
-        self.gpio.watch(CS_INT, self.int_flash.cs)
-        self.gpio.watch(CS_EXT, self.ext_flash.cs)
-        self.gpio.watch(CS_LCD, self.lcd.cs)
+        self.gpio.watch(CS_INT, self.int_flash.cs, role="int_flash.cs")
+        self.gpio.watch(CS_EXT, self.ext_flash.cs, role="ext_flash.cs")
+        self.gpio.watch(CS_LCD, self.lcd.cs, role="lcd.cs")
         if history:
             for pin in range(64):
                 self.gpio.watch(pin, lambda v, p=pin: self.events.append((self.now, p, v)))
