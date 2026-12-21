@@ -25,6 +25,7 @@ examples/sum.ld
 examples/cpu.py
 examples/machine.py
 examples/mini.py
+examples/panel.py
 examples/routine.py
 examples/trace.py
 pi32v2_emu/CC0-1.0.txt
@@ -44,6 +45,7 @@ pi32v2_emu/mini.py
 pi32v2_emu/pi32v2.toml
 pi32v2_emu/routine.py
 pi32v2_emu/viewer.py
+pi32v2_emu/viewer_gtk.py
 pi32v2_emu/viewer_mini.py
 pyproject.toml
 tests/run.py

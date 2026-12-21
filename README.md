@@ -17,6 +17,29 @@ make demo-machine
 
 For use outside this checkout, run `python3 -m pip install .` in a virtual environment. For an offline install with setuptools (65+) and wheel already available, add `--no-build-isolation --no-index`. The package ships source. The first Core construction builds a shared library in `~/.cache/pi32v2_emu`. Set `PI32V2_EMU_BUILD` before import to choose another trusted, writable cache. The build key covers sources, compiler version, CC, CFLAGS, Python version and architecture. Use a fresh cache after system library changes.
 
+## Open the interactive Mini
+
+Run `make viewer` in this checkout or `python3 -m pi32v2_emu.viewer_mini`
+after installation. The desktop window needs a graphical session and a
+Python interpreter with GTK 4 and GdkPixbuf introspection, PyGObject and
+Cairo integration. On Ubuntu these are provided by `gir1.2-gtk-4.0`,
+`gir1.2-gdkpixbuf-2.0`, `python3-gi` and `python3-gi-cairo`. A virtual
+environment may lack access to system bindings. No GUI libraries are needed
+for the emulator or `python3 -m pi32v2_emu.viewer_mini --check`.
+
+Hold the Up arrow or the **Up** button. The guest turns its blue square
+green on the next scan. The other buttons demonstrate key levels. Tab to a
+key and hold Space to operate it without a mouse. Losing window focus
+releases all keys. Pause freezes execution but still accepts key changes.
+Step requests one instruction. Reset releases keys and leaves the display
+blank and paused until you run the guest again. The demo runs one scan per
+tick without a real-time target.
+
+Try `python3 -I examples/panel.py` for a different [session](#viewer-sessions)
+with a 96×40 display. Hold the arrows on the picture or the keyboard to
+move the bar at a target of 60 positions per second. The viewer reads
+local in-memory pixels and sends key levels only to the session.
+
 ## Test a routine
 
 [The routine demo](examples/routine.py) builds a tiny program using the bundled encoder. It adds two words, writes the result through a pointer in r2 and returns it in r0. Run `make demo-routine` to see both calls and two expected errors.

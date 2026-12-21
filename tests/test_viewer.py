@@ -1,4 +1,6 @@
 """Exercise the same controls and display contracts without importing a GUI."""
+from pathlib import Path
+import runpy
 import sys
 import unittest
 
@@ -38,6 +40,25 @@ class Viewer(unittest.TestCase):
     def setUp(self):
         self.session = Counter()
         self.c = Controller(self.session)
+
+    def test_slider(self):
+        example = Path(__file__).resolve().parents[1] / "examples" / "panel.py"
+        session = runpy.run_path(str(example))["Slider"]()
+        c = Controller(session)
+        start = c.frame()
+        self.assertEqual((start.width, start.height), (96, 40))
+        c.resume(0)
+        c.down(7, session.skin.hit(480, 400, 384, 200))
+        c.tick(.04)
+        self.assertEqual(session.position, 48)
+        self.assertNotEqual(start, c.frame())
+        c.up(7)
+        c.down(7, session.skin.hit(480, 400, 108, 266))
+        c.tick(.08)
+        self.assertEqual(start, c.frame())
+        c.reset()
+        self.assertFalse(session.held)
+        self.assertNotIn("gi", sys.modules)
 
     def test_frame(self):
         self.assertNotIn("gi", sys.modules)

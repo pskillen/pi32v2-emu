@@ -58,7 +58,7 @@ def guest(*, repeat=False):
 
 
 class MiniSession:
-    name = "Mini · Hold UP to turn the square green"
+    name = "Mini · Hold UP for green"
     skin = rate = None
     keys = ((Key("EXIT", "Exit", "Escape"), Key("DOWN", "Down", "Down"),
              Key("UP", "Up", "Up"), Key("MENU", "Menu", "m")),)
