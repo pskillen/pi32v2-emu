@@ -30,7 +30,7 @@ _STATE_VERSION = 1
 @cache
 def _model_build():
     root = Path(__file__).parent
-    files = ("emu.py", "machine.py", "ac695n.py", "buses.py", "mini.py")
+    files = ("emu.py", "machine.py", "ac695n.py", "buses.py")
     return sha256(b"".join(sha256((root / f).read_bytes()).digest() for f in files)).digest()
 
 

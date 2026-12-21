@@ -24,7 +24,6 @@ examples/sum.c
 examples/sum.ld
 examples/cpu.py
 examples/machine.py
-examples/mini.py
 examples/panel.py
 examples/routine.py
 examples/trace.py
@@ -41,12 +40,10 @@ pi32v2_emu/encoding.py
 pi32v2_emu/gen_c.py
 pi32v2_emu/gen_sleigh.py
 pi32v2_emu/machine.py
-pi32v2_emu/mini.py
 pi32v2_emu/pi32v2.toml
 pi32v2_emu/routine.py
 pi32v2_emu/viewer.py
 pi32v2_emu/viewer_gtk.py
-pi32v2_emu/viewer_mini.py
 pyproject.toml
 tests/run.py
 tests/test_buses.py
@@ -54,7 +51,6 @@ tests/test_compiled.py
 tests/test_core.py
 tests/test_generation.py
 tests/test_machine.py
-tests/test_mini.py
 tests/test_routine.py
 tests/test_soc.py
 tests/test_viewer.py
@@ -174,21 +170,18 @@ def exercise(tmp, root):
 
         if tree == root:
             run("make", "PYTHON=" + sys.executable, "check", "demo-cpu", "demo-routine",
-                "demo-machine", "demo-mini", "demo-trace", cwd=root)
+                "demo-machine", "demo-trace", cwd=root)
         else:
             run(*PYTHON, "-m", "pip", "--isolated", "install", "--no-index", "--no-deps",
                 "--no-cache-dir", "--no-build-isolation", "--target", target, root)
             for folder in ("examples", "tests"):
                 shutil.copytree(root / folder, target / folder, ignore=shutil.ignore_patterns("__pycache__"))
             run(*PYTHON, target / "tests/run.py")
-            for name in ("cpu", "routine", "machine", "mini", "trace"):
+            for name in ("cpu", "routine", "machine", "trace"):
                 run(*PYTHON, "-c", "import runpy,sys; sys.path.insert(0,sys.argv.pop(1)); "
                     "runpy.run_path(sys.argv.pop(1), run_name='__main__')",
                     target, root / f"examples/{name}.py", "--installed")
         run(*PYTHON, "-c", IDENTITY, tree, cache)
-        run(*PYTHON, "-c", "import runpy,sys; sys.path.insert(0,sys.argv.pop(1)); "
-            "runpy.run_module('pi32v2_emu.viewer_mini', run_name='__main__'); "
-            "sys.exit('unexpected GTK import' if 'gi' in sys.modules else 0)", tree, "--check")
         generated, = cache.glob("*/pi32v2_gen.c")
         digest = hashlib.sha256(generated.read_bytes()).hexdigest()
         print("generated", digest)

@@ -18,10 +18,6 @@ demo-routine:
 demo-machine:
 	$(PYTHON) -I examples/machine.py
 
-.PHONY: demo-mini
-demo-mini:
-	$(PYTHON) -I examples/mini.py
-
 .PHONY: dist check-dist
 dist:
 	$(PYTHON) -I preview.py
@@ -40,4 +36,4 @@ demo-trace:
 
 .PHONY: viewer
 viewer:
-	$(PYTHON) -m pi32v2_emu.viewer_mini
+	$(PYTHON) -I examples/panel.py
