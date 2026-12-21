@@ -317,3 +317,32 @@ class CallbackOrder(unittest.TestCase):
         self.assertEqual((n.selected, n.wel, n.cmd, n.data[0]), (False, 0, [], 99))
         self.assertEqual(m.run_batches(1).reason, "stop")
         self.assertEqual(m.run_batches(1).steps, 1)
+
+    def test_invalid_roles(self):
+        g = JlGpio()
+        g.watch(3, print, role="select")
+        before = g.config()
+        for invalid in ("", 2, "select"):
+            self.assertRaises(ValueError, g.watch, 3, print, role=invalid)
+            self.assertEqual(g.config(), before)
+
+    def test_replay_configuration(self):
+        def configured(*, edges=True, streaming=True, column=0, bulk=True,
+                       transform="rx", guard="report", role="select"):
+            m = Machine()
+            gpio = m.add_device(256, 256, JlGpio(port_edges=edges))
+            flash = SpiNor(memory(), 1, streaming=streaming, on_write=lambda *args: None, guard_id=guard)
+            gpio.watch(3, flash.cs, role=role)
+            lcd = Lcd(first_col=column)
+            m.add_device(512, 32, JlSpi([flash, lcd], bulk=bulk, rx_transform=bytes, transform_id=transform))
+            return m
+
+        state = configured().export_state()
+        configured().import_state(state)
+        for option, value in dict(edges=False, streaming=False, column=1, bulk=False,
+                                  transform="other", guard="other", role=None).items():
+            with self.subTest(option=option):
+                target = configured(**{option: value})
+                before = target.export_state()
+                self.assertRaises(ValueError, target.import_state, state)
+                self.assertEqual(target.export_state(), before)
