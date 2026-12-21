@@ -1,6 +1,7 @@
 """Deterministic single-core machines for trusted guests and devices."""
 from copy import deepcopy
 from dataclasses import dataclass
+from functools import wraps
 from weakref import WeakKeyDictionary
 
 from .emu import BREAK, FAULT, IDLE, STOPPED, Core, _range, _unsigned
@@ -72,6 +73,21 @@ class Plain(Device):
         self.mem = dict(state)
 
 
+def _scheduler(method):
+    """Guard the whole call, including deadline queries and ticks between slices."""
+    @wraps(method)
+    def guarded(self, *args, **kwargs):
+        if self._active:
+            raise ValueError("machine scheduler already active")
+        self._active = True
+        try:
+            return method(self, *args, **kwargs)
+        finally:
+            self._active = False
+
+    return guarded
+
+
 class Machine:
     def __init__(self):
         self.core = Core()
@@ -79,6 +95,7 @@ class Machine:
         self._regions = {}
         self._devices = []
         self._fallback = None
+        self._active = False
         self._batching = False
         self._skipped = 0
         self._sleeping = False
@@ -236,10 +253,11 @@ class Machine:
                     self.core._deadline = limit
                     self.core._apply_limit()
 
+    @_scheduler
     def run_batches(self, budget, *, until=None, trace=False):
         """Run a cooperating profile with Core.run resume and idle semantics."""
-        if self._sleeping or self._batching:
-            raise ValueError("cannot batch a sleeping or active machine")
+        if self._sleeping:
+            raise ValueError("cannot batch a sleeping machine")
         _unsigned(budget, 64)
         end = _unsigned(until, 64) if until is not None else 2**64 - 1
         rows = [] if trace else None
@@ -287,6 +305,7 @@ class Machine:
     def step(self, **kwargs):
         return self.run(1, **kwargs)
 
+    @_scheduler
     def run(self, budget, *, until=None, trace=False, idle_jumps=10000):
         _unsigned(idle_jumps, 64)
         _unsigned(budget, 64)

@@ -466,3 +466,71 @@ class ProfileBus(unittest.TestCase):
             with self.assertRaises(ValueError):
                 m.dma_write(1150, b"1234")
             self.assertEqual(m.core.peek(382, 2), b"ab")
+
+
+class Reentry(unittest.TestCase):
+    def test_tick_cannot_exceed_outer_budget(self):
+        class Nested(Alarm):
+            def tick(self):
+                self.when = None
+                self.h.run_batches(3)
+
+        m = Machine()
+        m.map_rom(0, NOP * 10)
+        m.add_device(64, 4, Nested([], 0))
+        with self.assertRaises(ValueError):
+            m.run_batches(1)
+        self.assertEqual((m.core.steps, m.now, m.core.pc), (0, 0, 0))
+        self.assertEqual(m.run_batches(1).pc, 2)
+
+    def test_query_tick_and_mmio_caught(self):
+        for outer in ("run", "run_batches", "step"):
+            with self.subTest(outer=outer):
+                m = Machine()
+                m.map_rom(0, STORE + NOP)
+                m.core.set_reg(0, 64)
+                seen = set()
+
+                def check(where):
+                    before = (m.core.steps, m.core.pc)
+                    for execute in (lambda: m.run(1), lambda: m.run_batches(1), m.step):
+                        with self.assertRaisesRegex(ValueError, "active"):
+                            execute()
+                        self.assertEqual((m.core.steps, m.core.pc), before)
+                    seen.add(where)
+
+                class Nested(Alarm):
+                    def next_event(self):
+                        check("query")
+                        return self.when
+
+                    def tick(self):
+                        self.when = None
+                        check("tick")
+
+                    def write(self, off, size, value):
+                        check("write")
+                        self.h.event_changed()
+
+                m.add_device(64, 4, Nested([], 0))
+                result = m.step() if outer == "step" else getattr(m, outer)(1)
+                self.assertEqual((result.reason, result.steps, result.pc), ("budget", 1, 2))
+                self.assertEqual(seen, {"query", "tick", "write"})
+                self.assertEqual(m.run(1).pc, 4)
+
+    def test_uncaught_mmio_reentry_faults_then_recovers(self):
+        class Nested(Device):
+            def write(self, off, size, value):
+                self.h.step()
+
+        for outer in ("run", "run_batches"):
+            m = Machine()
+            m.map_rom(0, STORE + NOP)
+            m.core.set_reg(0, 64)
+            m.add_device(64, 4, Nested())
+            result = getattr(m, outer)(1)
+            self.assertEqual((result.reason, result.steps, m.now), ("fault", 0, 0))
+            self.assertIsInstance(m.core.mmio_error, ValueError)
+            m.core.pc = 2
+            self.assertEqual(m.run_batches(1).pc, 4)
+            self.assertIsNone(m.core.mmio_error)
