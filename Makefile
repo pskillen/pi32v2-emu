@@ -28,3 +28,8 @@ dist:
 
 check-dist:
 	$(PYTHON) -I preview.py --check
+
+.PHONY: check-compiled
+check-compiled: export PI32V2_LLVM := $(PI32V2_LLVM)
+check-compiled:
+	$(PYTHON) -I examples/compiled.py
