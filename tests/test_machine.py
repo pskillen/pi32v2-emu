@@ -697,3 +697,65 @@ class Transfer(unittest.TestCase):
         self.assertEqual(m.run_batches(1).steps, 1)
         m.import_state(state)
         self.assertEqual(m.run(1).steps, 1)
+
+    def test_invalid_data_trees(self):
+        import sys
+
+        calls = []
+
+        class Buffer(Device):
+            options = None
+            data = None
+
+            def config(self):
+                return self.options
+
+            def save(self):
+                return self.data
+
+            def load(self, data):
+                calls.append(data)
+                self.data = data
+
+        m = Machine()
+        m.map_rom(0, NOP)
+        dev = m.add_device(32, 4, Buffer())
+        state = m.export_state()
+        loop = []
+        loop.append(loop)
+        mapping = {}
+        mapping["back"] = mapping
+        child = []
+        parent = (child,)
+        child.append(parent)
+        deep = None
+        for _ in range(sys.getrecursionlimit() + 1):
+            deep = [deep]
+
+        for bad in (loop, mapping, parent, deep):
+            with self.assertRaises(ValueError):
+                m.import_state(state[:5] + ((bad,), state[6]))
+            self.assertEqual(m.export_state(), state)
+            for field in ("data", "options"):
+                setattr(dev, field, bad)
+                with self.assertRaises(ValueError):
+                    m.export_state()
+                setattr(dev, field, None)
+                self.assertEqual(m.export_state(), state)
+        self.assertEqual(calls, [])
+        m.import_state(state)
+        self.assertEqual(calls, [None])
+        self.assertEqual(m.step().steps, 1)
+
+    def test_shared_acyclic_data(self):
+        m = Machine()
+        dev = m.add_device(32, 4, Plain())
+        shared = [None, False, 3, "value", b"bytes", ({"key": 4},)]
+        dev.mem = {0: shared, 1: shared}
+        state = m.export_state()
+        shared.append(5)
+        for _ in range(2):
+            m.import_state(state)
+            self.assertEqual(dev.mem[0], shared[:-1])
+            dev.mem[0].append(6)
+            self.assertEqual(dev.mem[1], shared[:-1])

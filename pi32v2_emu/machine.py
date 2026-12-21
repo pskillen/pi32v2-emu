@@ -35,20 +35,38 @@ def _model_build():
 
 def _data(value):
     """Detach plain data without invoking custom copying or decoding hooks."""
+    try:
+        return _detach(value, set())
+    except RecursionError as exc:
+        raise ValueError("machine state nested too deeply") from exc
+
+
+def _detach(value, ancestors):
     kind = type(value)
     if value is None or kind in (int, bool, str, bytes):
         return value
-    if kind is tuple or kind is list:
-        return kind(_data(item) for item in value)
-    if kind is dict:
-        return {_data(k): _data(v) for k, v in value.items()}
-    raise ValueError("unsupported machine state data")
+    if kind not in (tuple, list, dict):
+        raise ValueError("unsupported machine state data")
+    # Track only the current path. Sibling references get independent copies.
+    key = id(value)
+    if key in ancestors:
+        raise ValueError("cyclic machine state")
+    ancestors.add(key)
+    try:
+        if kind is dict:
+            return {_detach(k, ancestors): _detach(v, ancestors) for k, v in value.items()}
+        return kind(_detach(item, ancestors) for item in value)
+    finally:
+        ancestors.remove(key)
 
 
 def _digest(data):
     # Format 2 records values without process-dependent object references.
     # Only encode local data. There is no decoder at this API boundary.
-    return sha256(marshal.dumps(data, 2)).digest()
+    try:
+        return sha256(marshal.dumps(data, 2)).digest()
+    except RecursionError as exc:
+        raise ValueError("machine state nested too deeply") from exc
 
 
 def _component(obj):
