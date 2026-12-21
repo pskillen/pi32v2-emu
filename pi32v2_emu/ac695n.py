@@ -70,6 +70,7 @@ class JlTimer(Device):
         elif reg == 0xC:
             self.pwm = value
         self._line()
+        self.h.event_changed()
 
     def save(self):
         return (self.con, self.cnt, self.prd, self.pwm, self.t0)
@@ -186,6 +187,7 @@ class CoreRegs(Device):
                 self.tprd = value
             self._tt_push()
             self.h.set_irq(self.IRQ_TICK, self.tcon & 0x80)
+            self.h.event_changed()
             return
         if 0x100 <= reg < 0x120:
             self.icfg[(reg - 0x100) >> 2] = value
@@ -466,7 +468,7 @@ class JlMmu(Device):
             if not entry & 0x2000:
                 raise ValueError("invalid MMU page")
             addr = (entry & 0x1fff) * 128 + index
-            self.h._dma(addr, 1, False)
+            self.h._flat_dma(addr, 1, False)
             yield addr
 
     def read(self, off, size):
@@ -475,7 +477,7 @@ class JlMmu(Device):
     def write(self, off, size, value):
         addresses = list(self._addresses(off, size))
         for addr in addresses:
-            self.h._dma(addr, 1, True)
+            self.h._flat_dma(addr, 1, True)
         for addr, byte in zip(addresses, value.to_bytes(size, "little")):
             self.h.dma_write(addr, bytes([byte]))
 

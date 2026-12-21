@@ -99,7 +99,7 @@ assert cpu.accelerated_steps > 0
 
 The addition decrements the counter modulo 2³². The branch returns six bytes from its end when the result is nonzero. An initial zero therefore takes 2³² trips to exit. Supply a bounded budget as usual. Registration accepts up to eight distinct even heads, including zero. All six bytes must fit one flat region and the fall-through address must fit 32 bits. Invalid code, addresses and capacity overflow raise ValueError. Re-registering a valid head is harmless. Inspect `counted_loops`, use `del_counted_loop(head)` (False if absent) or `clear_counted_loops()`. The set survives reset and must match for Python snapshot restore.
 
-At each registered head, `Core.run` checks live bytes again, so modified code runs normally unless it still matches a supported loop. It only batches whole trips within the remaining budget and absolute limit. The last trip in each batch runs normally to set flags and PC. Tracing, breakpoints inside the loop, code redirection within it, repeat and conditional contexts, enabled pending IRQs and active handlers prevent batching. Machine keeps its single-instruction scheduling. For an external scheduler, bound each call by the next event.
+At each registered head, `Core.run` checks live bytes again, so modified code runs normally unless it still matches a supported loop. It only batches whole trips within the remaining budget and absolute limit. The last trip in each batch runs normally to set flags and PC. Tracing, breakpoints inside the loop, code redirection within it, repeat and conditional contexts, enabled pending IRQs and active handlers prevent batching. `Machine.run` keeps its single-instruction scheduling. The opt-in `run_batches` method can use counted loops. For an external scheduler, bound each call by the next event.
 
 The host diagnostic `accelerated_steps` counts instructions elided over the Core's lifetime, including across reset and restore. Guest steps and time still include them. A pending stop is checked before a batch. A stop arriving during one can wait up to 3,072 guest instructions for the next poll, possibly in the next run. Only the stop request can be sent concurrently. Keep other operations on one thread.
 
@@ -124,7 +124,7 @@ Python rejects invalid configuration before changing the core. Boolean switches 
 
 [Run the timer guest](examples/machine.py) with `make demo-machine`. It programs TIMER1 and sleeps. The timer starts at clock 1 with a period of 10. At clock 11 the IRQ is pending. Two instructions acknowledge the timer and return at clock 13. Only five instructions ran.
 
-`Machine()` owns a fresh Core. Use `map_ram(base, size)`, `map_rom(base, image_bytes)` and `alias(base, target_base)` to create disjoint flat regions. Aliases share the whole target and its permissions. Use `core.poke` for initialization, including ROM. Device DMA through `dma_read(address, size)` and `dma_write(address, bytes)` must fit one flat region, with positive length and write permission for writes. Guest writes to ROM, gaps and refused accesses fault. Inspect `core.error` and `core.mmio_error` before continuing.
+`Machine()` owns a fresh Core. Use `map_ram(base, size)`, `map_rom(base, image_bytes)` and `alias(base, target_base)` to create disjoint flat regions. Aliases share the whole target and its permissions. Use `core.poke` for initialization, including ROM. By default, device DMA through `dma_read(address, size)` and `dma_write(address, bytes)` must fit one flat region, with positive length and write permission for writes. Guest writes to ROM, gaps and refused accesses fault. Inspect `core.error` and `core.mmio_error` before continuing.
 
 Use `run(budget, until=None, trace=False, idle_jumps=10000)` or `step()` for one instruction. The result has reason, steps completed in this call, absolute now, pc and optional Core-format trace rows. Model time counts one clock per instruction or pair plus idle jumps. Device events run in registration order at each boundary, including the final one. A sleeping CPU advances to the next event or absolute deadline. Only a deliverable IRQ wakes it. Stops include
 
@@ -133,6 +133,22 @@ Use `run(budget, until=None, trace=False, idle_jumps=10000)` or `step()` for one
 - `limit` for the Core absolute step limit, `stop` for a pending request, `break` before an instruction including the initial PC or IRQ handler, and `fault` on guest failure. Remove a breakpoint to continue.
 
 Set registers and host controls through `machine.core`. Leave execution, layout, MMIO dispatch, native configuration and restore to Machine. Keep runs small and single-threaded. There is no built-in mask ROM. To model a known call, set a breakpoint on its address, check the stop PC, perform a bounded host operation using DMA and set PC to the guest return address. Host operations cost zero clocks. Bound the total number of such calls separately.
+
+### Opt-in scheduling for cooperating devices
+
+Use `machine.run_batches(budget, until=None, trace=False)` only when all devices report stable absolute deadlines. Whenever a callback creates or advances a deadline, call `self.h.event_changed()` before returning. The current instruction completes first. The temporary limit only shortens the current slice and leaves the host step limit in place. Use ordinary `run` for arbitrary devices. A machine still sleeping from `run` must wake there first.
+
+This method returns the same result type with different scheduling rules.
+
+- Check the budget, then the absolute time bound, then service due devices in ascending base-address order. Events exactly at a stopping boundary wait for a subsequent call with remaining time and budget. Tick callbacks may schedule other devices strictly in the future.
+- Execute a `Core.run` slice up to the nearest bound. Each slice resumes through a breakpoint at its starting PC. Breakpoints reached inside the slice or on interrupt entry still stop execution. Handle stops outside the method and bound any retries. Trace uses the same slice boundaries with counted-loop acceleration disabled. Keep traced budgets small because Core allocates a buffer for the requested slice.
+- Idle advances immediately to the next event even on the last instruction. With no event or an earlier time bound, it returns `time` at the supplied bound, or `idle` if neither exists. Execution can resume without an IRQ. Each jump consumes an idle instruction from the budget.
+
+### Opt-in data windows
+
+`machine.set_fallback(Plain())` attaches one device at offset zero for otherwise unmapped data. With this option the device covering the first address handles the whole MMIO transfer, including a crossing into another device or gap. The fallback gets absolute addresses. Flat overlaps, address overflow and instruction fetches from devices or gaps still fault. The fallback participates in events and snapshots.
+
+To expose a translated DMA window, override `Device.dma_span(off, size, write)`. Return a flat address and the positive number of bytes covered from this offset, up to the remaining size. Translation must be deterministic and side-effect free. A request must fit a single device and at most 1 MiB. Machine checks all spans and write permissions before copying in order. Spans cannot point to devices. Gaps and fallback storage are inaccessible to DMA.
 
 ### Add a device
 
@@ -165,7 +181,7 @@ machine = Machine()
 alarm = machine.add_device(0x1000, 4, Alarm())
 ```
 
-Register each Device instance once. `attach` sets h and base. Reads take a byte offset and width and return an integer. Writes also take a value and return None. Return False to refuse either operation. `Plain()` is little-endian read-back storage. Use one producer per interrupt line. Return an absolute unsigned 64-bit deadline or None from `next_event`. A tick must clear or advance its own deadline beyond now. Keep callbacks bounded, avoid reentry, and schedule other devices strictly in the future.
+Register each Device instance once. `attach` sets h and base. Reads take a byte offset and width and return an integer. Writes also take a value and return None. Return False to refuse either operation. `Plain()` is little-endian read-back storage. Use one producer per interrupt line. Return an absolute unsigned 64-bit deadline or None from `next_event`. A tick must clear or advance its own deadline beyond now. Keep callbacks bounded and schedule other devices strictly in the future. During execution, nested calls to the same machine’s `run`, `step` or `run_batches` raise ValueError. An uncaught exception in an MMIO callback faults the access. Never run the underlying Core directly from a callback.
 
 `snapshot()` returns an opaque handle valid only on its originating machine. Keep it alive for repeated `restore(handle)`. Handles hold CPU, writable memory, IRQ state, skipped time, sleep and device data. A foreign or malformed handle, changed device schema or configuration, changed image, Core layout, build or options fails before loading. There is no file format. Store all mutable state including deadlines in deepcopy-safe values from `save`. Supply fixed configuration through `config()` and bump `schema` when changing the state format. Trusted devices must accept their own saved state in `load` without raising, triggering callbacks or changing other devices. Host limits, breakpoints and observers stay attached. Restore clears stop requests. Host output already observed stays visible and can repeat on replay. UART history belongs to device state.
 

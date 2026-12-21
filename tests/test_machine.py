@@ -248,3 +248,289 @@ class Native(unittest.TestCase):
                         self.assertEqual(m.dma_read(0x40000, 2), b"\x78\x56")
                         self.assertEqual(m.dma_read(0x40002, 2), b"\x34\x12")
                         self.assertEqual(m.core.r[2], 0x12345678)
+
+
+class Alarm(Device):
+    def __init__(self, log, when=None):
+        self.log = log
+        self.when = when
+
+    def next_event(self):
+        return self.when
+
+    def tick(self):
+        self.log.append((self.base, self.h.now, self.h.core.steps))
+        self.when = None
+
+    def write(self, off, size, value):
+        self.when = self.h.now + value if value else None
+        self.h.event_changed()
+
+
+NOP = enc("nop")
+
+
+class Batches(unittest.TestCase):
+    def test_ties_and_last_idle(self):
+        log = []
+        m = Machine()
+        m.map_rom(0, IDLE + NOP)
+        for i in (32, 16):
+            m.add_device(i, 4, Alarm(log, 12))
+        result = m.run_batches(1, until=12)
+        self.assertEqual((result.steps, result.now, result.reason), (1, 12, "budget"))
+        self.assertEqual(m.run_batches(0).steps, 0)
+        self.assertEqual(m.run_batches(2, until=12).reason, "time")
+        self.assertEqual(log, [])
+        self.assertEqual(m.run_batches(1).pc, 4)
+        self.assertEqual(log, [(16, 12, 1), (32, 12, 1)])
+
+    def test_idle_resume_and_sleep_guard(self):
+        m = Machine()
+        m.map_rom(0, IDLE * 3)
+        self.assertEqual(m.run_batches(2).reason, "idle")
+        self.assertEqual(m.run_batches(2, until=30).now, 30)
+        self.assertEqual(m.run(1).steps, 1)
+        with self.assertRaises(ValueError):
+            m.run_batches(1)
+
+    def test_cross_device_tick_and_bad_deadline(self):
+        m = Machine()
+        m.map_rom(0, NOP * 8)
+        log = []
+        first = m.add_device(32, 4, Alarm(log))
+
+        class Trigger(Alarm):
+            def tick(self):
+                super().tick()
+                first.when = self.h.now + 2
+
+        m.add_device(64, 4, Trigger(log, 1))
+        m.run_batches(6)
+        self.assertEqual(log, [(64, 1, 1), (32, 3, 3)])
+        first.when = 6
+        first.tick = lambda: None
+        with self.assertRaises(ValueError):
+            m.run_batches(1)
+
+    def test_native_tick_boundary(self):
+        for native in ((), ("tick",)):
+            m = AC695N(STORE + NOP * 8, base=BASE, native=native)
+            m.core_regs.write(0xf4, 4, 3)
+            m.core.set_reg(0, CORE + 0xec)
+            m.core.set_reg(1, 1)
+            m.run_batches(4)
+            self.assertFalse(m.core_regs.tcon & 0x80)
+            m.run_batches(1)
+            self.assertTrue(m.core_regs.tcon & 0x80)
+
+    def test_reschedule_and_limit(self):
+        for initial, delay in ((None, 3), (8, 3), (2, 5), (3, 0), (8, 1)):
+            m = Machine()
+            log = []
+            m.map_rom(0, STORE + NOP * 12)
+            m.add_device(64, 4, Alarm(log, initial))
+            m.core.set_reg(0, 64)
+            m.core.set_reg(1, delay)
+            m.core.set_limit(4)
+            r = m.run_batches(10)
+            self.assertEqual((r.reason, r.steps), ("limit", 4))
+            self.assertEqual(log, [(64, delay, delay)] if 0 < delay <= 4 else [])
+            m.core.set_limit(0)
+            self.assertEqual(m.run_batches(6).now, 10)
+            self.assertEqual(log, [(64, delay, delay)] if delay else [])
+
+    def test_break_resume_stop_fault(self):
+        m = Machine()
+        m.map_rom(0, NOP * 2 + STORE)
+        m.core.add_breakpoint(2)
+        self.assertEqual(m.run_batches(5).reason, "break")
+        self.assertEqual(m.now, 1)
+        m.core.request_stop()
+        self.assertEqual(m.run_batches(3).reason, "stop")
+        self.assertEqual(m.run_batches(3).reason, "fault")
+        self.assertEqual(m.now, 2)
+        m.core.set_reg(0, 64)
+        m.add_device(64, 4, Plain())
+        self.assertEqual(m.run_batches(1).pc, 6)
+
+    def test_irq_entry_break_and_resume(self):
+        m = timer_guest()
+        m.core.add_breakpoint(BASE + 8)
+        r = m.run_batches(5)
+        self.assertEqual((r.reason, r.steps, r.now, r.pc), ("break", 3, 11, BASE + 8))
+        self.assertEqual(m.run_batches(2).pc, BASE + 6)
+        self.assertEqual(m.core.get_reg("irq_entries"), 1)
+
+    def test_notification_then_fault(self):
+        class Broken(Alarm):
+            def write(self, *args):
+                super().write(*args)
+                raise RuntimeError("failed device")
+
+        m = Machine()
+        m.map_rom(0, STORE + NOP * 8)
+        m.add_device(64, 4, Broken([]))
+        m.core.set_reg(0, 64)
+        m.core.set_reg(1, 2)
+        m.core.set_limit(5)
+        self.assertEqual(m.run_batches(10).reason, "fault")
+        self.assertIsInstance(m.core.mmio_error, RuntimeError)
+        m.core.pc = 2
+        self.assertEqual(m.run_batches(10).steps, 5)
+
+    def test_irq_trace(self):
+        reference = timer_guest().run(5, trace=True)
+        for trace in (False, True):
+            m = timer_guest()
+            r = m.run_batches(5, trace=trace)
+            self.assertEqual((r.steps, r.now, r.pc), (5, 13, BASE + 6))
+            self.assertEqual(r.trace, reference.trace if trace else None)
+            self.assertEqual((m.core.get_reg("irq_entries"), m.timer1.con), (1, 0))
+
+    def test_counted_deadline(self):
+        loop = NOP + enc("add.ri.neg7", r=3, n=127) + enc("bnez", r=3, n=253)
+        states = []
+        for trace in (True, False):
+            m = Machine()
+            log = []
+            m.map_rom(0, loop)
+            m.core.set_reg(3, 1000)
+            m.core.add_counted_loop(0)
+            m.add_device(32, 4, Alarm(log, 1001))
+            r = m.run_batches(3000, trace=trace)
+            self.assertEqual(log, [(32, 1001, 1001)])
+            self.assertEqual((r.steps, r.now, r.pc, m.core.r[3]), (3000, 3000, 6, 0))
+            self.assertEqual(m.core.accelerated_steps > 0, not trace)
+            states.append(m.core.get_reg("psr"))
+        self.assertEqual(*states)
+
+
+class ProfileBus(unittest.TestCase):
+    def test_gap_and_first_address(self):
+        m = Machine()
+        m.map_rom(0, STORE + LOAD)
+        d = m.add_device(32, 2, Plain())
+        fb = m.set_fallback(Plain())
+        m.core.set_reg(0, 32)
+        m.core.set_reg(1, 1234)
+        self.assertEqual(m.run(1).steps, 1)
+        self.assertEqual(d.read(0, 4), 1234)
+        fb.write(40, 4, 65)
+        m.core.set_reg(0, 40)
+        self.assertEqual(m.run(1).steps, 1)
+        self.assertEqual(m.core.r[2], 65)
+        saved = m.snapshot()
+        fb.write(40, 4, 0)
+        m.restore(saved)
+        self.assertEqual(fb.read(40, 4), 65)
+        for address in (40, 32):
+            m.core.pc = address
+            self.assertEqual(m.step().reason, "fault")
+        m.map_rom(42, b"ab")
+        for addr in (40, 42, 0xfffffffe):
+            m.core.pc = 0
+            m.core.set_reg(0, addr)
+            self.assertEqual(m.step().reason, "fault")
+        self.assertEqual(m.core.peek(42, 2), b"ab")
+
+    def test_invalid_translation(self):
+        m = Machine()
+        m.map_ram(0, 8)
+        d = m.add_device(16, 2 << 20, Device())
+        for count in (0, -1, 5):
+            d.dma_span = lambda off, size, write: (0, count)
+            with self.assertRaises(ValueError):
+                m.dma_read(16, 4)
+        with self.assertRaises(ValueError):
+            m.dma_read(16, (1 << 20) + 1)
+
+    def test_split_dma_preflight(self):
+        class Window(Device):
+            second = 16
+
+            def dma_span(self, off, size, write):
+                page, index = divmod(off, 128)
+                return (self.second if page else 256) + index, min(size, 128 - index)
+
+        m = Machine()
+        m.map_ram(256, 128)
+        m.map_ram(16, 128)
+        m.map_rom(512, b"xx")
+        window = m.add_device(1024, 256, Window())
+        m.dma_write(1150, b"abcd")
+        self.assertEqual(m.dma_read(1150, 4), b"abcd")
+        self.assertEqual(m.core.peek(16, 2), b"cd")
+        for target in (512, 1024, 0xffffffff, 0):
+            window.second = target
+            with self.assertRaises(ValueError):
+                m.dma_write(1150, b"1234")
+            self.assertEqual(m.core.peek(382, 2), b"ab")
+
+
+class Reentry(unittest.TestCase):
+    def test_tick_cannot_exceed_outer_budget(self):
+        class Nested(Alarm):
+            def tick(self):
+                self.when = None
+                self.h.run_batches(3)
+
+        m = Machine()
+        m.map_rom(0, NOP * 10)
+        m.add_device(64, 4, Nested([], 0))
+        with self.assertRaises(ValueError):
+            m.run_batches(1)
+        self.assertEqual((m.core.steps, m.now, m.core.pc), (0, 0, 0))
+        self.assertEqual(m.run_batches(1).pc, 2)
+
+    def test_query_tick_and_mmio_caught(self):
+        for outer in ("run", "run_batches", "step"):
+            with self.subTest(outer=outer):
+                m = Machine()
+                m.map_rom(0, STORE + NOP)
+                m.core.set_reg(0, 64)
+                seen = set()
+
+                def check(where):
+                    before = (m.core.steps, m.core.pc)
+                    for execute in (lambda: m.run(1), lambda: m.run_batches(1), m.step):
+                        with self.assertRaisesRegex(ValueError, "active"):
+                            execute()
+                        self.assertEqual((m.core.steps, m.core.pc), before)
+                    seen.add(where)
+
+                class Nested(Alarm):
+                    def next_event(self):
+                        check("query")
+                        return self.when
+
+                    def tick(self):
+                        self.when = None
+                        check("tick")
+
+                    def write(self, off, size, value):
+                        check("write")
+                        self.h.event_changed()
+
+                m.add_device(64, 4, Nested([], 0))
+                result = m.step() if outer == "step" else getattr(m, outer)(1)
+                self.assertEqual((result.reason, result.steps, result.pc), ("budget", 1, 2))
+                self.assertEqual(seen, {"query", "tick", "write"})
+                self.assertEqual(m.run(1).pc, 4)
+
+    def test_uncaught_mmio_reentry_faults_then_recovers(self):
+        class Nested(Device):
+            def write(self, off, size, value):
+                self.h.step()
+
+        for outer in ("run", "run_batches"):
+            m = Machine()
+            m.map_rom(0, STORE + NOP)
+            m.core.set_reg(0, 64)
+            m.add_device(64, 4, Nested())
+            result = getattr(m, outer)(1)
+            self.assertEqual((result.reason, result.steps, m.now), ("fault", 0, 0))
+            self.assertIsInstance(m.core.mmio_error, ValueError)
+            m.core.pc = 2
+            self.assertEqual(m.run_batches(1).pc, 4)
+            self.assertIsNone(m.core.mmio_error)

@@ -1,6 +1,7 @@
 """Deterministic single-core machines for trusted guests and devices."""
 from copy import deepcopy
 from dataclasses import dataclass
+from functools import wraps
 from weakref import WeakKeyDictionary
 
 from .emu import BREAK, FAULT, IDLE, STOPPED, Core, _range, _unsigned
@@ -31,6 +32,10 @@ class Device:
 
     def write(self, off, size, value):
         return False
+
+    def dma_span(self, off, size, write):
+        """Translate a prefix to (flat address, positive byte count)."""
+        raise ValueError("device does not support DMA")
 
     def next_event(self):
         return None
@@ -68,12 +73,30 @@ class Plain(Device):
         self.mem = dict(state)
 
 
+def _scheduler(method):
+    """Guard the whole call, including deadline queries and ticks between slices."""
+    @wraps(method)
+    def guarded(self, *args, **kwargs):
+        if self._active:
+            raise ValueError("machine scheduler already active")
+        self._active = True
+        try:
+            return method(self, *args, **kwargs)
+        finally:
+            self._active = False
+
+    return guarded
+
+
 class Machine:
     def __init__(self):
         self.core = Core()
         self.core.set_mmio(self._access)
         self._regions = {}
         self._devices = []
+        self._fallback = None
+        self._active = False
+        self._batching = False
         self._skipped = 0
         self._sleeping = False
         self._snapshots = WeakKeyDictionary()
@@ -128,46 +151,161 @@ class Machine:
                 return addr - base, writable, dev
         raise ValueError(f"unmapped or crossing access {addr:#x}+{size}")
 
+    def set_fallback(self, device):
+        """Opt into first-address MMIO with one device for unmapped data."""
+        if self._fallback is not None or not isinstance(device, Device) or device.h is not None:
+            raise ValueError("expected one unattached fallback")
+        device.attach(self, 0)
+        self._fallback = device
+        self._devices.append(device)
+        return device
+
     def _access(self, addr, size, write, value):
-        off, _, dev = self._find(addr, size)
+        if self._fallback is None:
+            off, _, dev = self._find(addr, size)
+        else:
+            _range(addr, size)
+            off, dev = addr, self._fallback
+            for base, (end, _, mapped) in self._regions.items():
+                if mapped is None and base < addr + size and addr < end:
+                    return False  # never shadow flat memory, including ROM
+                if base <= addr < end:
+                    off, dev = addr - base, mapped
         if dev is None:
             return False
         return dev.write(off, size, value) if write else dev.read(off, size)
 
-    def _dma(self, addr, size, write):
-        _, writable, dev = self._find(addr, size)
-        if dev is not None or (write and not writable):
+    def _flat_dma(self, addr, size, write):
+        _, writable, target = self._find(addr, size)
+        if target is not None or (write and not writable):
             raise ValueError("DMA requires accessible flat memory")
 
+    def _dma(self, addr, size, write):
+        off, writable, dev = self._find(addr, size)
+        if dev is None:
+            if write and not writable:
+                raise ValueError("DMA destination is read-only")
+            return [(addr, size)]
+
+        # Resolve every span before changing memory. Translations must be
+        # side-effect free and cannot recurse through another device.
+        if size > 1 << 20:
+            raise ValueError("translated DMA exceeds 1 MiB")
+        spans = []
+        while size:
+            physical, count = dev.dma_span(off, size, write)
+            if not 0 < _unsigned(count, 32) <= size:
+                raise ValueError("invalid DMA span")
+            self._flat_dma(physical, count, write)
+            spans.append((physical, count))
+            off += count
+            size -= count
+        return spans
+
     def dma_read(self, addr, size):
-        self._dma(addr, size, False)
-        return self.core.peek(addr, size)
+        return b"".join(self.core.peek(a, n) for a, n in self._dma(addr, size, False))
 
     def dma_write(self, addr, data):
         if not isinstance(data, (bytes, bytearray)):
             raise TypeError("expected DMA bytes")
-        self._dma(addr, len(data), True)
-        self.core.poke(addr, data)
+        offset = 0
+        for a, n in self._dma(addr, len(data), True):
+            self.core.poke(a, data[offset:offset + n])
+            offset += n
 
     def set_irq(self, index, level):
         self.core.irq_line(index, bool(level))
 
-    def _events(self):
+    def _events(self, devices=None):
         future = []
-        for dev in self._devices:
+        fired = False
+        for dev in (self._devices if devices is None else devices):
             when = dev.next_event()
             if when is not None and _unsigned(when, 64) <= self.now:
                 dev.tick()
+                fired = True
                 when = dev.next_event()
                 if when is not None and _unsigned(when, 64) <= self.now:
                     raise ValueError("device did not advance its deadline")
             if when is not None:
                 future.append(when)
+        if fired and devices is not None:
+            # A tick may also move a previously visited device's deadline.
+            event = self._next_event()
+            if event is not None and event <= self.now:
+                raise ValueError("cross-device deadline must be in the future")
+            return event
         return min(future, default=None)
+
+    def _next_event(self):
+        return min((_unsigned(t, 64) for d in self._devices
+                    if (t := d.next_event()) is not None), default=None)
+
+    def event_changed(self):
+        """Notify the scheduler of a new or earlier deadline during execution."""
+        if self._batching:
+            event = self._next_event()
+            if event is not None:
+                # Zero disables a Core limit. A callback cannot interrupt its
+                # own instruction, even when it schedules work immediately.
+                limit = max(1, event - self._skipped)
+                if not self.core._deadline or limit < self.core._deadline:
+                    self.core._deadline = limit
+                    self.core._apply_limit()
+
+    @_scheduler
+    def run_batches(self, budget, *, until=None, trace=False):
+        """Run a cooperating profile with Core.run resume and idle semantics."""
+        if self._sleeping:
+            raise ValueError("cannot batch a sleeping machine")
+        _unsigned(budget, 64)
+        end = _unsigned(until, 64) if until is not None else 2**64 - 1
+        rows = [] if trace else None
+        core = self.core
+        start = core.steps
+        devices = sorted(self._devices, key=lambda d: d.base)
+        reason = "budget"
+        while core.steps - start < budget:
+            if self.now >= end:
+                reason = "time"
+                break
+            event = self._events(devices)
+            boundary = min(end, event) if event is not None else end
+            n = min(budget - (core.steps - start), boundary - self.now)
+            self._batching = True
+            try:
+                if trace:
+                    done, batch = core.run(n, trace=True)
+                    rows.extend(batch)
+                else:
+                    done = core.run(n)
+            finally:
+                self._batching = False
+                if core._deadline:
+                    core._deadline = 0
+                    core._apply_limit()
+
+            status = core.status
+            if status == IDLE:
+                event = self._next_event()
+                if event is None and until is None:
+                    reason = "idle"
+                    break
+                wake = min(end, event) if event is not None else end
+                self._skipped += max(0, wake - self.now)
+                core.set_skipped(self._skipped)
+                if event is None or event > end:
+                    reason = "time"
+                    break
+            elif status in (BREAK, FAULT, STOPPED) or not done:
+                reason = {BREAK: "break", FAULT: "fault", STOPPED: "stop"}.get(status, "limit")
+                break
+        return RunResult(reason, core.steps - start, self.now, core.pc, rows)
 
     def step(self, **kwargs):
         return self.run(1, **kwargs)
 
+    @_scheduler
     def run(self, budget, *, until=None, trace=False, idle_jumps=10000):
         _unsigned(idle_jumps, 64)
         _unsigned(budget, 64)
